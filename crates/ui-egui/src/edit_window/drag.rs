@@ -62,7 +62,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 *tt = t2;
             }
             let plan = drag_plan(ctx, &s, app.engine.revision, clips, (*from_track, *tt), *grab_at);
-            *delta = move_delta(&plan, &s, *from_track, at - *grab_at, ctx.input(|i| i.modifiers.command));
+            let mac = ctx.os().is_mac();
+            let (time_locked, flip) = ctx.input(|i| (i.modifiers.ctrl, mac && i.modifiers.command));
+            *delta = if time_locked { 0 } else { move_delta(&plan, &s, *from_track, at - *grab_at, flip) };
         }
         Some(Gesture::TrimStart { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, true, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::TrimEnd { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, false, ctx.input(|i| i.modifiers.command)),
@@ -352,6 +354,11 @@ fn drop_clips(app: &mut SoundApp, clips: Vec<ClipId>, delta: Samples, from: Trac
 }
 
 fn trim_clip(app: &mut SoundApp, clip: ClipId, to: Samples, start: bool) {
+    if app.ui.trim_tce && app.engine.session().find_clip(clip).is_some_and(|(_, c)| c.is_audio()) {
+        let key = if start { "start" } else { "end" };
+        let _ = app.run("clip.tce_trim", json!({"clip": clip.0, key: to}));
+        return;
+    }
     let spot = Spot::trim(app.engine.session(), clip, start, to);
     spot_or_run(app, spot);
 }

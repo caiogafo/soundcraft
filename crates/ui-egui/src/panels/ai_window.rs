@@ -7,7 +7,7 @@ use soundcraft_time::Range;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-const MAX_SELECTION_SECS: f64 = 600.0;
+const CHUNK_SECS: f64 = 480.0;
 
 #[derive(Clone)]
 struct ChatEntry {
@@ -57,16 +57,8 @@ fn resolve_api_key(override_key: &str) -> String {
     String::new()
 }
 
-fn render_selection_wav(session: &Session, range: Range) -> Result<(Vec<u8>, f64), String> {
+fn render_one_wav(session: &Session, range: Range) -> Result<Vec<u8>, String> {
     let sr = session.sample_rate.hz().max(1);
-    let len = range.end.saturating_sub(range.start);
-    if len <= 0 {
-        return Err("select a range on the timeline first".into());
-    }
-    let secs = len as f64 / f64::from(sr);
-    if secs > MAX_SELECTION_SECS {
-        return Err(format!("selection is {secs:.1} s (max {MAX_SELECTION_SECS:.0} s)"));
-    }
     let rendered = soundcraft_mix::render_range(session, range, 512);
     let frames = rendered.first().map_or(0, Vec::len);
     if frames == 0 {
@@ -82,8 +74,26 @@ fn render_selection_wav(session: &Session, range: Range) -> Result<(Vec<u8>, f64
     let resampled = if sr == 16_000 { vec![mono] } else { soundcraft_dsp::offline::resample(&[mono], sr, 16_000) };
     let buf = craft_audio::AudioBuffer { sample_rate: 16_000, channels: resampled };
     let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Int16);
-    let wav = craft_audio::encode(&buf, &opts).map_err(|e| e.to_string())?;
-    Ok((wav, secs))
+    craft_audio::encode(&buf, &opts).map_err(|e| e.to_string())
+}
+
+fn render_selection_wavs(session: &Session, range: Range) -> Result<(Vec<(Range, Vec<u8>)>, f64), String> {
+    let sr = session.sample_rate.hz().max(1);
+    let len = range.end.saturating_sub(range.start);
+    if len <= 0 {
+        return Err("select a range on the timeline first".into());
+    }
+    let secs = len as f64 / f64::from(sr);
+    let max_chunk = ((f64::from(sr) * CHUNK_SECS).round() as i64).max(1);
+    let mut chunks = Vec::new();
+    let mut cur = range.start;
+    while cur < range.end {
+        let end = cur.saturating_add(max_chunk).min(range.end);
+        let sub = Range::new(cur, end);
+        chunks.push((sub, render_one_wav(session, sub)?));
+        cur = end;
+    }
+    Ok((chunks, secs))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -92,16 +102,16 @@ fn spawn_request(
     session_snapshot: Arc<Session>,
     api_key: String,
     prompt: String,
-    wav_audio: Option<Vec<u8>>,
+    audio_chunks: Vec<(Range, Vec<u8>)>,
 ) -> Receiver<AiReply> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let engine = soundcraft_engine::Engine::new((*session_snapshot).clone());
+        let sr = f64::from(engine.session().sample_rate.hz().max(1));
         let mut server = soundcraft_automation::mcp::Server::new(soundcraft_automation::Headless::new(engine));
         let cfg = soundcraft_automation::gemini::GeminiConfig::new(api_key);
-        let audio_ref = wav_audio.as_deref().map(|b| (b, "audio/wav"));
         let mut tool_calls = Vec::new();
-        let result = soundcraft_automation::gemini::ask_with_audio_bytes(&mut server, &cfg, &prompt, audio_ref, |name, args| {
+        let mut collect = |name: &str, args: &Value| {
             if name == "execute"
                 && let Some(cmd) = args.get("command").and_then(Value::as_str)
             {
@@ -117,7 +127,38 @@ fn spawn_request(
                     }
                 }
             }
-        });
+        };
+        let result = if audio_chunks.is_empty() {
+            soundcraft_automation::gemini::ask_with_audio_bytes(&mut server, &cfg, &prompt, None, collect)
+        } else if audio_chunks.len() == 1 {
+            let wav = &audio_chunks[0].1;
+            soundcraft_automation::gemini::ask_with_audio_bytes(&mut server, &cfg, &prompt, Some((wav, "audio/wav")), collect)
+        } else {
+            let total = audio_chunks.len();
+            let mut parts = Vec::with_capacity(total);
+            let mut err_out = None;
+            for (idx, (r, wav)) in audio_chunks.iter().enumerate() {
+                let s0 = r.start as f64 / sr;
+                let s1 = r.end as f64 / sr;
+                let seg_prompt = format!(
+                    "[Segment {}/{total}: timeline range {s0:.2}s..{s1:.2}s ({}..{} samples). Add this offset to timestamps inside this audio clip when placing markers.]\n\n{prompt}",
+                    idx + 1,
+                    r.start,
+                    r.end
+                );
+                match soundcraft_automation::gemini::ask_with_audio_bytes(&mut server, &cfg, &seg_prompt, Some((wav, "audio/wav")), &mut collect) {
+                    Ok(reply) => parts.push(format!("--- Segment {}/{total} ({s0:.1}s–{s1:.1}s) ---\n{reply}", idx + 1)),
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            match err_out {
+                Some(e) => Err(e),
+                None => Ok(parts.join("\n\n")),
+            }
+        };
         let _ = tx.send(AiReply { result, tool_calls });
         ctx.request_repaint();
     });
@@ -130,7 +171,7 @@ fn spawn_request(
     _session_snapshot: Arc<Session>,
     _api_key: String,
     _prompt: String,
-    _wav_audio: Option<Vec<u8>>,
+    _audio_chunks: Vec<(Range, Vec<u8>)>,
 ) -> Receiver<AiReply> {
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = tx.send(AiReply { result: Err("AI Assistant is not supported in the browser build".into()), tool_calls: Vec::new() });
@@ -266,9 +307,16 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                 let prompt = rt.prompt.trim().to_string();
                 rt.prompt.clear();
                 let key = resolve_api_key(&rt.api_key_override);
-                let (wav_opt, audio_note) = if rt.send_selection_audio && has_sel {
-                    match render_selection_wav(app.engine.session(), sel) {
-                        Ok((wav, secs)) => (Some(wav), Some(format!("[audio: {secs:.1} s]"))),
+                let (chunks, audio_note) = if rt.send_selection_audio && has_sel {
+                    match render_selection_wavs(app.engine.session(), sel) {
+                        Ok((chunks, secs)) => {
+                            let note = if chunks.len() > 1 {
+                                format!("[audio: {secs:.1} s in {} parts]", chunks.len())
+                            } else {
+                                format!("[audio: {secs:.1} s]")
+                            };
+                            (chunks, Some(note))
+                        }
                         Err(e) => {
                             rt.history.push(ChatEntry { is_user: true, text: prompt, audio_note: None });
                             rt.history.push(ChatEntry { is_user: false, text: format!("Audio render error: {e}"), audio_note: None });
@@ -276,10 +324,10 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                 } else {
-                    (None, None)
+                    (Vec::new(), None)
                 };
                 rt.history.push(ChatEntry { is_user: true, text: prompt.clone(), audio_note });
-                rt.pending = Some(spawn_request(ctx.clone(), app.engine.session_arc(), key, prompt, wav_opt));
+                rt.pending = Some(spawn_request(ctx.clone(), app.engine.session_arc(), key, prompt, chunks));
             }
         });
 

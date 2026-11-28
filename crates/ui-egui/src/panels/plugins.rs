@@ -67,6 +67,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if info.id == "eq_7band" || info.id == "eq_1band" {
                     eq_curve(ui, info.id, &ins);
+                } else if matches!(info.id, "compressor" | "maximizer" | "gate" | "deesser") {
+                    dynamics_curve(ui, info.id, &ins);
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
@@ -247,4 +249,69 @@ fn preset_menu(
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+}
+
+fn dynamics_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
+    let t = Tokens::current();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 110.0), Sense::hover());
+    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(14, 18, 22));
+    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let inner = r.shrink(6.0);
+    let to_xy = |in_db: f32, out_db: f32| {
+        let x = inner.min.x + ((in_db + 60.0) / 60.0).clamp(0.0, 1.0) * inner.width();
+        let y = inner.max.y - ((out_db + 60.0) / 60.0).clamp(0.0, 1.0) * inner.height();
+        pos2(x, y)
+    };
+    for db in [-45.0_f32, -30.0, -15.0] {
+        let p0 = to_xy(db, -60.0);
+        let p1 = to_xy(db, 0.0);
+        ui.painter().line_segment([p0, p1], Stroke::new(1.0, Color32::from_gray(28)));
+        let h0 = to_xy(-60.0, db);
+        let h1 = to_xy(0.0, db);
+        ui.painter().line_segment([h0, h1], Stroke::new(1.0, Color32::from_gray(28)));
+    }
+    ui.painter().line_segment([to_xy(-60.0, -60.0), to_xy(0.0, 0.0)], Stroke::new(1.0, Color32::from_gray(48)));
+    let get = |k: &str, def: f32| ins.params.get(k).copied().unwrap_or(def);
+    let thresh = get("threshold", if id == "maximizer" { -6.0 } else { -20.0 });
+    let ratio = if id == "maximizer" { 100.0 } else { get("ratio", 4.0).max(1.0) };
+    let knee = get("knee", 6.0).max(0.0);
+    let makeup = get("makeup", 0.0);
+    let range_db = get("range", -40.0);
+    let mut pts = Vec::with_capacity(61);
+    for i in 0..=60 {
+        let x_db = -60.0 + i as f32;
+        let out_db = match id {
+            "gate" => {
+                if x_db < thresh {
+                    (x_db - (thresh - x_db) * (ratio - 1.0)).max(x_db + range_db).max(-60.0)
+                } else {
+                    x_db
+                }
+            }
+            "deesser" => {
+                if x_db > thresh {
+                    thresh + (x_db - thresh) / ratio
+                } else {
+                    x_db
+                }
+            }
+            _ => {
+                let over = x_db - thresh;
+                let gr = if knee > 1e-3 && 2.0 * over.abs() <= knee {
+                    let s = 1.0 - 1.0 / ratio;
+                    let k = over + knee * 0.5;
+                    s * k * k / (2.0 * knee)
+                } else if over > 0.0 {
+                    (1.0 - 1.0 / ratio) * over
+                } else {
+                    0.0
+                };
+                (x_db - gr + makeup).clamp(-60.0, 0.0)
+            }
+        };
+        pts.push(to_xy(x_db, out_db));
+    }
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.accent)));
+    let tx = to_xy(thresh, -60.0).x;
+    ui.painter().line_segment([pos2(tx, inner.min.y), pos2(tx, inner.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 190, 90, 120)));
 }

@@ -21,6 +21,13 @@ impl SoundApp {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
                 }
+                if id == "edit.extend_selection_up" {
+                    let s = self.engine.session();
+                    self.edit_layout.ensure_visible = s.tracks.iter().find(|t| !t.hidden && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
+                } else if id == "edit.extend_selection_down" {
+                    let s = self.engine.session();
+                    self.edit_layout.ensure_visible = s.tracks.iter().rfind(|t| !t.hidden && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
+                }
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }

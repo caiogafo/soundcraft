@@ -176,6 +176,15 @@ fn hit_test<'a>(inp: &LaneInput<'a>) -> LaneHits<'a> {
         None
     };
     let body_hit = clip_at(track, at_origin);
+    let edge_hit = if body_hit.is_none() && matches!(tool, Tool::Smart | Tool::Trim) {
+        track.clips().iter().rev().find(|c| {
+            let xs = x_of(s, tl, c.start);
+            let xe = x_of(s, tl, c.end());
+            (origin.x - xs).abs() < 6.0 || (origin.x - xe).abs() < 6.0
+        })
+    } else {
+        None
+    };
     // Check fade endpoints before clip bodies: a full-length fade can end exactly
     // at the next clip's start, where `clip_at` would otherwise choose that neighbour.
     let fade_handle = if tool == Tool::Smart && auto_view.is_none() {
@@ -193,7 +202,7 @@ fn hit_test<'a>(inp: &LaneInput<'a>) -> LaneHits<'a> {
     } else {
         None
     };
-    let hit = fade_handle.or(curve_handle).map(|(c, _)| c).or(body_hit).cloned();
+    let hit = fade_handle.or(curve_handle).map(|(c, _)| c).or(body_hit).or(edge_hit).cloned();
     LaneHits { point_hit, line_hit, fade_handle, curve_handle, hit }
 }
 
@@ -393,13 +402,19 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                     let value = automation_breakpoint_value(track, param, at, lane, p, mods);
                     let _ = app.run("automation.set_point", json!({"track": track.id.0, "param": automation_id(param), "at": at, "value": value}));
                 } else if let Some(c) = &hit {
-                    let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
-                    ids.push(c.id.0);
-                    let _ = app.run("edit.select", json!({"clips": ids}));
-                    if s.edit.edit_mode == EditMode::Spot {
-                        match Spot::clips(s, vec![c.id], None, 0) {
-                            Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
-                            None => app.dialogs.open = None,
+                    if (mods.ctrl || mods.command) && !mods.shift && !mods.alt {
+                        let _ = app.run("edit.move_clips", json!({"clips": [c.id.0], "to": app.position()}));
+                    } else {
+                        let mut ids: Vec<u64> = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect() } else { Vec::new() };
+                        if !ids.contains(&c.id.0) {
+                            ids.push(c.id.0);
+                        }
+                        let _ = app.run("edit.select", json!({"clips": ids}));
+                        if s.edit.edit_mode == EditMode::Spot {
+                            match Spot::clips(s, vec![c.id], None, 0) {
+                                Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
+                                None => app.dialogs.open = None,
+                            }
                         }
                     }
                 }
@@ -438,6 +453,12 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                         }
                         None => new_midi_clip(app, s, track.id, at, at),
                     }
+                }
+            }
+            _ if (mods.command || mods.ctrl) && auto_view.is_some() => {
+                if let Some(param) = auto_view.as_ref() {
+                    let value = automation_breakpoint_value(track, param, at, lane, p, mods);
+                    let _ = app.run("automation.set_point", json!({"track": track.id.0, "param": automation_id(param), "at": at, "value": value}));
                 }
             }
             _ if !selector_press => place_insertion(app, ui, s, track.id, at, mods.shift),

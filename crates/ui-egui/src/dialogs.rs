@@ -36,7 +36,7 @@ pub enum Dialog {
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
-    RenameMarker { id: soundcraft_model::MarkerId, name: String },
+    RenameMarker { id: soundcraft_model::MarkerId, name: String, comments: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
@@ -134,8 +134,8 @@ impl Dialogs {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
     }
 
-    pub fn open_rename_marker(&mut self, id: soundcraft_model::MarkerId, name: &str) {
-        self.set(Dialog::RenameMarker { id, name: name.to_string() });
+    pub fn open_rename_marker(&mut self, id: soundcraft_model::MarkerId, name: &str, comments: &str) {
+        self.set(Dialog::RenameMarker { id, name: name.to_string(), comments: comments.to_string() });
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False
@@ -570,6 +570,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
                             .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
                     });
+                    let fold_key = egui::Id::unique("bounce_fold_down");
+                    let mut fold_choice: String = ui.ctx().memory(|m| m.data.get_temp(fold_key)).unwrap_or_else(|| "none".into());
+                    if app.engine.session().main_format().channels() >= 6 {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::localization::text("Channel Layout"));
+                            let label = match fold_choice.as_str() {
+                                "5.0" => "5.0 (No LFE)",
+                                "stereo" => "Stereo Fold-down",
+                                _ => "Session (5.1+)",
+                            };
+                            craft_ui::ComboBox::from_id_salt("bounce_channel_layout").selected_text(label).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut fold_choice, "none".into(), "Session (5.1+)");
+                                ui.selectable_value(&mut fold_choice, "5.0".into(), "5.0 (No LFE)");
+                                ui.selectable_value(&mut fold_choice, "stereo".into(), "Stereo Fold-down");
+                            });
+                        });
+                        ui.ctx().memory_mut(|m| m.data.insert_temp(fold_key, fold_choice.clone()));
+                    }
                     ui.label(
                         egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
                             .small()
@@ -578,7 +596,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if buttons(ui, "Bounce", enter) {
                         let p = bounce_path(path, *format);
                         bounce_params = Some(
-                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
+                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "fold_down": fold_choice}),
                         );
                     }
                 }
@@ -594,10 +612,19 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
                     }
                 }
-                Dialog::RenameMarker { id, name } => {
-                    name_field(ui, name);
+                Dialog::RenameMarker { id, name, comments } => {
+                    if first_frame {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("marker_name_init"), false));
+                    }
+                    name_field_with_key(ui, name, egui::Id::unique("marker_name_init"));
+                    ui.add_space(4.0);
+                    ui.label(crate::localization::text("Comments"));
+                    crate::widgets::named_text_field(
+                        ui.add(egui::TextEdit::multiline(comments).desired_rows(3).desired_width(260.0).lock_focus(false)),
+                        crate::localization::text("Comments"),
+                    );
                     if buttons(ui, "OK", enter) {
-                        action = Some(("markers.edit".into(), json!({"id": id.0, "rename": name})));
+                        action = Some(("markers.edit".into(), json!({"id": id.0, "rename": name, "comments": comments})));
                     }
                 }
                 Dialog::ClearClips { clips, sources, message } => {
@@ -909,7 +936,21 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
-    if !out.response.has_focus() {
+    let init_id = out.response.id.with("init_focus");
+    if !ui.ctx().data(|d| d.get_temp::<bool>(init_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.insert_temp(init_id, true));
+        out.response.request_focus();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
+        out.state.cursor.set_char_range(Some(all));
+        out.state.store(ui.ctx(), out.response.id);
+    }
+}
+
+fn name_field_with_key(ui: &mut egui::Ui, name: &mut String, init_id: egui::Id) {
+    let mut out = egui::TextEdit::singleline(name).show(ui);
+    let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
+    if !ui.ctx().data(|d| d.get_temp::<bool>(init_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.insert_temp(init_id, true));
         out.response.request_focus();
         let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
         out.state.cursor.set_char_range(Some(all));

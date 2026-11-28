@@ -19,11 +19,43 @@ fn group(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui, Rect)) {
     add(&mut child, r);
 }
 
+const TOOLBAR_SECTIONS: [(&str, &str); 8] = [
+    ("edit_modes", "Edit Modes"),
+    ("zoom", "Zoom"),
+    ("tools", "Tools"),
+    ("counters", "Counters"),
+    ("grid_nudge", "Grid & Nudge"),
+    ("transport", "Transport"),
+    ("meters", "Meters"),
+    ("ai", "AI Assistant"),
+];
+
+fn toolbar_visible(app: &SoundApp, id: &str) -> bool {
+    !app.ui.toolbar_hidden.iter().any(|h| h == id)
+}
+
+fn toolbar_customize_menu(app: &mut SoundApp, ui: &mut Ui) {
+    ui.label(egui::RichText::new(crate::localization::text("Toolbar")).strong());
+    ui.separator();
+    for (id, label) in TOOLBAR_SECTIONS {
+        let mut shown = toolbar_visible(app, id);
+        if ui.checkbox(&mut shown, crate::localization::text(label)).changed() {
+            if shown {
+                app.ui.toolbar_hidden.retain(|h| h != id);
+            } else if toolbar_visible(app, id) {
+                app.ui.toolbar_hidden.push(id.to_string());
+            }
+        }
+    }
+}
+
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
     ui.add_space(4.0);
+    let bg_resp = ui.interact(full, ui.scope_id().with("toolbar_bg"), Sense::click());
+    bg_resp.context_menu(|ui| toolbar_customize_menu(app, ui));
     egui::ScrollArea::horizontal()
         .id_salt("edit_toolbar_scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -31,15 +63,31 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                edit_modes(app, ui);
-                zoom_group(app, ui);
-                tools(app, ui);
-                counters(app, ui);
-                grid_nudge(app, ui);
-                transport(app, ui);
-                tempo_meter(app, ui);
-                output_meter(app, ui);
-                ai_assistant_button(app, ui);
+                if toolbar_visible(app, "edit_modes") {
+                    edit_modes(app, ui);
+                }
+                if toolbar_visible(app, "zoom") {
+                    zoom_group(app, ui);
+                }
+                if toolbar_visible(app, "tools") {
+                    tools(app, ui);
+                }
+                if toolbar_visible(app, "counters") {
+                    counters(app, ui);
+                }
+                if toolbar_visible(app, "grid_nudge") {
+                    grid_nudge(app, ui);
+                }
+                if toolbar_visible(app, "transport") {
+                    transport(app, ui);
+                }
+                if toolbar_visible(app, "meters") {
+                    output_meter(app, ui);
+                }
+                if toolbar_visible(app, "ai") {
+                    ai_assistant_button(app, ui);
+                }
+                ui.menu_button("▾", |ui| toolbar_customize_menu(app, ui)).response.on_hover_text(crate::localization::text("Customize Toolbar"));
             });
         });
 }
@@ -197,9 +245,37 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
                     (Tool::Pencil, "pencil"),
                 ] {
                     let smart_member = cur == Tool::Smart && matches!(tool, Tool::Trim | Tool::Selector | Tool::Grabber);
-                    let tip = format!("{}{}", crate::localization::text(tool.label()), tool.fkey().map(|k| format!(" ({k})")).unwrap_or_default());
-                    if icon_button(ui, vec2(36.0, 26.0), icon, cur == tool || smart_member, &tip).clicked() {
+                    let tip = if tool == Tool::Trim && app.ui.trim_tce {
+                        "Trim Tool: TCE — Time Compression/Expansion (F6 to cycle, right-click to switch)".to_string()
+                    } else if tool == Tool::Trim {
+                        format!(
+                            "{}{} (right-click for TCE)",
+                            crate::localization::text(tool.label()),
+                            tool.fkey().map(|k| format!(" ({k})")).unwrap_or_default()
+                        )
+                    } else {
+                        format!("{}{}", crate::localization::text(tool.label()), tool.fkey().map(|k| format!(" ({k})")).unwrap_or_default())
+                    };
+                    let resp = icon_button(ui, vec2(36.0, 26.0), icon, cur == tool || smart_member, &tip);
+                    if tool == Tool::Trim && app.ui.trim_tce {
+                        ui.painter().text(resp.rect.right_bottom() + vec2(-2.0, -1.0), Align2::RIGHT_BOTTOM, "TCE", bold(7.5), t.accent);
+                    }
+                    if resp.clicked() {
                         let _ = app.run("edit.tool", json!({"tool": tool.id()}));
+                    }
+                    if tool == Tool::Trim {
+                        resp.context_menu(|ui| {
+                            if ui.selectable_label(!app.ui.trim_tce, crate::localization::text("Standard Trim")).clicked() {
+                                app.ui.trim_tce = false;
+                                let _ = app.run("edit.tool", json!({"tool": "trim"}));
+                                ui.close();
+                            }
+                            if ui.selectable_label(app.ui.trim_tce, "TCE (Time Compression/Expansion)").clicked() {
+                                app.ui.trim_tce = true;
+                                let _ = app.run("edit.tool", json!({"tool": "trim"}));
+                                ui.close();
+                            }
+                        });
                     }
                 }
             });
@@ -256,6 +332,39 @@ fn fmt_pos(app: &SoundApp, at: i64, f: TimeFormat) -> String {
     s.format_position(at, f)
 }
 
+fn counter_segments(s: &str) -> Vec<(usize, usize)> {
+    let mut segs = Vec::new();
+    let mut start = None;
+    for (i, b) in s.bytes().enumerate() {
+        if b.is_ascii_digit() {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(st) = start.take() {
+            segs.push((st, i));
+        }
+    }
+    if let Some(st) = start {
+        segs.push((st, s.len()));
+    }
+    segs
+}
+
+fn counter_seg_at_x(text: &str, segs: &[(usize, usize)], text_r: Rect, char_w: f32, x: f32) -> usize {
+    let total_w = text.chars().count() as f32 * char_w;
+    let x0 = text_r.max.x - total_w;
+    let char_idx = ((x - x0) / char_w.max(1.0)).floor().max(0.0) as usize;
+    segs.iter().position(|&(a, b)| char_idx >= a && char_idx < b).unwrap_or_else(|| {
+        segs.iter()
+            .enumerate()
+            .min_by_key(|(_, (a, b))| {
+                let mid = (a + b) / 2;
+                mid.abs_diff(char_idx)
+            })
+            .map_or(0, |(idx, _)| idx)
+    })
+}
+
 /// Main and sub position counters with their format menus, selection readouts and dirty/device status.
 fn counters(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -264,46 +373,153 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         (s.edit.main_counter, s.edit.sub_counter.unwrap_or(TimeFormat::Samples), s.edit.selection)
     };
     let pos = app.counter_display.unwrap_or_else(|| app.position());
-    let (r, _) = ui.allocate_exact_size(vec2(318.0, 64.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(336.0, 64.0), Sense::hover());
     ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
-    let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 180.0, r.min.y + 44.0));
+    let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 198.0, r.min.y + 44.0));
+    let tri_r = Rect::from_min_max(pos2(main_r.max.x - 18.0, main_r.min.y), main_r.max);
+    let text_r = Rect::from_min_max(pos2(main_r.min.x + 6.0, main_r.min.y + 2.0), pos2(main_r.max.x - 18.0, main_r.max.y - 2.0));
     let txt = fmt_pos(app, pos, main_fmt);
+    let display_str = app.counter_edit.as_deref().unwrap_or(txt.as_str());
+    let font = if display_str.len() >= 10 { mono(21.0) } else { mono(24.0) };
+    let char_w = ui.painter().layout_no_wrap("0".into(), font.clone(), t.counter_text).size().x.max(1.0);
+    let text_resp = ui.interact(text_r, ui.scope_id().with("main_counter_text"), Sense::click());
+    let seg_state_id = ui.scope_id().with("counter_seg_state");
+    if text_resp.clicked() {
+        let click_x = text_resp.interact_pointer_pos().map_or(text_r.max.x, |p| p.x);
+        if app.counter_edit.is_none() {
+            app.counter_edit = Some(txt.clone());
+        }
+        if let Some(cur) = app.counter_edit.as_deref() {
+            let segs = counter_segments(cur);
+            if !segs.is_empty() {
+                let idx = counter_seg_at_x(cur, &segs, text_r, char_w, click_x);
+                ui.ctx().data_mut(|d| d.insert_temp(seg_state_id, (idx, true, 0usize)));
+            }
+        }
+    }
     let mut locate = None;
     let mut finish_counter_edit = false;
     if let Some(text) = app.counter_edit.as_mut() {
-        let id = ui.scope_id().with("main_counter_editor");
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(main_r));
-        child.visuals_mut().override_text_color = Some(t.counter_text);
-        let mut output = egui::TextEdit::singleline(text)
-            .id(id)
-            .frame(egui::Frame::NONE)
-            .font(mono(26.0))
-            .align(Align2::RIGHT_CENTER)
-            .desired_width(main_r.width())
-            .show(&mut child);
-        if !output.response.has_focus() {
-            output.response.request_focus();
-            output.state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
-            output.state.store(child.ctx(), output.response.id);
+        let segs = counter_segments(text);
+        let (mut seg_idx, mut fresh, mut typed) = ui.ctx().data(|d| d.get_temp::<(usize, bool, usize)>(seg_state_id)).unwrap_or((0, true, 0));
+        if !segs.is_empty() {
+            seg_idx = seg_idx.min(segs.len() - 1);
+            let (enter, escape, left, right, tab, up, down, back, next_sep, typed_chars) = ui.input(|i| {
+                let mut digits = Vec::new();
+                let mut sep = false;
+                for ev in &i.events {
+                    if let egui::Event::Text(s) = ev {
+                        for ch in s.chars() {
+                            if ch.is_ascii_digit() {
+                                digits.push(ch);
+                            } else if matches!(ch, '.' | ':' | '/' | '|') {
+                                sep = true;
+                            }
+                        }
+                    }
+                }
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::Tab),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Backspace),
+                    sep,
+                    digits,
+                )
+            });
+            if escape {
+                finish_counter_edit = true;
+            } else if enter {
+                locate = app.engine.session().parse_position(text, main_fmt).ok();
+                finish_counter_edit = locate.is_some();
+            } else {
+                if left && seg_idx > 0 {
+                    seg_idx -= 1;
+                    fresh = true;
+                    typed = 0;
+                }
+                if (right || tab || next_sep) && seg_idx + 1 < segs.len() {
+                    seg_idx += 1;
+                    fresh = true;
+                    typed = 0;
+                }
+                if (up || down)
+                    && let Some(&(a, b)) = segs.get(seg_idx)
+                    && let Ok(val) = text[a..b].parse::<i64>()
+                {
+                    let w = b - a;
+                    let next_val = if up { val + 1 } else { (val - 1).max(0) };
+                    let rep = format!("{next_val:0w$}");
+                    if rep.len() == w {
+                        text.replace_range(a..b, &rep);
+                    }
+                    fresh = true;
+                    typed = 0;
+                }
+                if back && let Some(&(a, b)) = segs.get(seg_idx) {
+                    let w = b - a;
+                    let zeros = "0".repeat(w);
+                    text.replace_range(a..b, &zeros);
+                    fresh = true;
+                    typed = 0;
+                }
+                for ch in typed_chars {
+                    if let Some(&(a, b)) = segs.get(seg_idx) {
+                        let w = b - a;
+                        if fresh {
+                            let mut rep = "0".repeat(w.saturating_sub(1));
+                            rep.push(ch);
+                            text.replace_range(a..b, &rep);
+                            fresh = false;
+                            typed = 1;
+                        } else {
+                            let cur_seg = &text[a..b];
+                            let mut rep: String = cur_seg.chars().skip(1).collect();
+                            rep.push(ch);
+                            text.replace_range(a..b, &rep);
+                            typed += 1;
+                        }
+                        if typed >= w && seg_idx + 1 < segs.len() {
+                            seg_idx += 1;
+                            fresh = true;
+                            typed = 0;
+                        }
+                    }
+                }
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(seg_state_id, (seg_idx, fresh, typed)));
         }
-        let (enter, escape) = child.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-        if escape {
-            finish_counter_edit = true;
-        } else if enter && output.response.has_focus() {
-            locate = app.engine.session().parse_position(text, main_fmt).ok();
-            finish_counter_edit = locate.is_some();
+        let p = ui.painter().with_clip_rect(text_r);
+        let total_w = text.chars().count() as f32 * char_w;
+        let x0 = text_r.max.x - total_w;
+        if let Some(&(a, b)) = segs.get(seg_idx) {
+            let hi = Rect::from_min_max(
+                pos2(x0 + a as f32 * char_w - 1.0, text_r.center().y - 12.0),
+                pos2(x0 + b as f32 * char_w + 1.0, text_r.center().y + 12.0),
+            );
+            p.rect_filled(hi, 2.0, t.counter_text);
+        }
+        for (ci, ch) in text.chars().enumerate() {
+            let in_seg = segs.get(seg_idx).is_some_and(|&(a, b)| ci >= a && ci < b);
+            let col = if in_seg { Color32::BLACK } else { t.counter_text };
+            p.text(pos2(x0 + (ci as f32 + 0.5) * char_w, text_r.center().y), Align2::CENTER_CENTER, ch, font.clone(), col);
         }
     } else {
-        ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
+        ui.painter().with_clip_rect(text_r).text(pos2(text_r.max.x, text_r.center().y), Align2::RIGHT_CENTER, txt, font, t.counter_text);
     }
     if finish_counter_edit {
         app.counter_edit = None;
+        ui.ctx().data_mut(|d| d.remove::<(usize, bool, usize)>(seg_state_id));
     }
     if let Some(at) = locate {
         let _ = app.run("transport.locate", json!({"at": at}));
     }
-    let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+    let resp = ui.interact(tri_r, ui.scope_id().with("main_counter"), Sense::click());
+    icons::draw(ui.painter(), Rect::from_center_size(tri_r.center(), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
     format_menu(app, &resp, main_fmt, "view.main_counter");
     // Start / End / Length.
     let s = app.engine.session();
@@ -314,7 +530,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     ];
     for (i, (label, val)) in rows.iter().enumerate() {
         let y = r.min.y + 10.0 + i as f32 * 13.0;
-        ui.painter().text(pos2(r.min.x + 214.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
+        ui.painter().text(pos2(r.min.x + 234.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
         ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, val, mono(11.0), t.counter_text);
     }
     // Sub counter row.
@@ -669,6 +885,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
 }
 
 /// Count-off, meter and tempo readouts; the tempo value edits the event at or before the playhead.
+#[allow(dead_code)]
 fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let (bpm, meter, countoff, click, bars) = {

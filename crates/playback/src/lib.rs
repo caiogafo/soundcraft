@@ -128,6 +128,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Render-channel -> physical-output-channel map (`None` mutes that channel).
+    OutputMap(Vec<Option<usize>>),
 }
 
 struct Shared {
@@ -250,6 +252,9 @@ impl Player {
                 );
                 match opened {
                     Some((config, Opened { stream, tx, grx, fault })) => {
+                        if !cfg.output_map.is_empty() {
+                            let _ = tx.send(Cmd::OutputMap(cfg.output_map.clone()));
+                        }
                         let rate = config.sample_rate;
                         let channels = usize::from(config.channels);
                         let buffer = match config.buffer_size {
@@ -422,6 +427,11 @@ impl Player {
     /// True when the plugin in this slot has its own editor.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.contains_key(&(track, slot))
+    }
+
+    /// Updates the live render-channel -> physical-output-channel mapping.
+    pub fn set_output_map(&self, map: Vec<Option<usize>>) {
+        let _ = self.tx.send(Cmd::OutputMap(map));
     }
 
     /// Opens the plugin's own editor window. Main thread only.

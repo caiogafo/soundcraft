@@ -144,9 +144,10 @@ pub fn session_text(e: &Engine) -> String {
         }
         out.push('\n');
     }
-    out.push_str("M A R K E R S  L I S T I N G\n#\tLOCATION\tNAME\n");
+    out.push_str("M A R K E R S  L I S T I N G\n#\tLOCATION\tNAME\tCOMMENTS\n");
     for m in &s.markers {
-        out.push_str(&format!("{}\t{}\t{}\n", m.number, fmt(m.start), m.name));
+        let clean_comments = m.comments.replace(['\t', '\r', '\n'], " ");
+        out.push_str(&format!("{}\t{}\t{}\t{}\n", m.number, fmt(m.start), m.name, clean_comments));
     }
     out
 }

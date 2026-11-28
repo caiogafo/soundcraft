@@ -218,16 +218,43 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     painter.text(pos2(x + 8.0, row.center().y), Align2::LEFT_CENTER, label, bold(11.0), t.marker_text);
                 }
                 // Click on the marker ruler: recall a marker; double-click renames it, or adds one.
-                let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click());
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let hit = s
-                        .markers
-                        .iter()
-                        .filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0))
-                        .find(|m| (x_of(&s, tl, m.start) - p.x).abs() < 8.0);
+                // Drag horizontally to move a marker; drag downward off the ruler to delete it.
+                let drag_id = ui.scope_id().with(("marker_drag", lane));
+                let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click_and_drag());
+                let find_marker = |x: f32| {
+                    s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)).find(|m| (x_of(&s, tl, m.start) - x).abs() < 8.0)
+                };
+                if resp.drag_started()
+                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                    && let Some(m) = find_marker(origin.x)
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(drag_id, (m.id.0, m.number)));
+                }
+                if resp.dragged()
+                    && let Some((mid, _)) = ui.ctx().data(|d| d.get_temp::<(u64, u32)>(drag_id))
+                    && let Some(p) = resp.interact_pointer_pos()
+                {
+                    if p.y > row.max.y + 18.0 {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NoDrop);
+                    } else {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        let free = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                        let raw = sample_at(&s, tl, p.x).max(0);
+                        let at = if free { raw } else { super::input::snap(&s, raw) };
+                        let _ = app.engine.execute_merged("markers.edit", &json!({"id": mid, "at": at}), &format!("marker_drag:{mid}"));
+                    }
+                } else if resp.drag_stopped() {
+                    if let Some((_, mnum)) = ui.ctx().data(|d| d.get_temp::<(u64, u32)>(drag_id)) {
+                        ui.ctx().data_mut(|d| d.remove::<(u64, u32)>(drag_id));
+                        if resp.interact_pointer_pos().is_some_and(|p| p.y > row.max.y + 18.0) {
+                            let _ = app.run("markers.delete", json!({"number": mnum}));
+                        }
+                    }
+                } else if let Some(p) = resp.interact_pointer_pos() {
+                    let hit = find_marker(p.x);
                     if resp.double_clicked() {
                         match hit {
-                            Some(m) => app.dialogs.open_rename_marker(m.id, &m.name),
+                            Some(m) => app.dialogs.open_rename_marker(m.id, &m.name, &m.comments),
                             None => {
                                 let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "ruler": lane}));
                             }

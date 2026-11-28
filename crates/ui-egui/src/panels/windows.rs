@@ -763,6 +763,76 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         for o in app.engine.session().outputs.clone() {
             ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
         }
+        ui.separator();
+        ui.label(egui::RichText::new(crate::localization::text("Output Channel Mapping")).strong());
+        let nch = main.channels().max(2);
+        let mut map = app.ui.audio.output_map.clone();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if ui.small_button("SMPTE (L R C LFE Ls Rs)").clicked() {
+                map = soundcraft_playback::AudioConfig::preset_smpte_51();
+                changed = true;
+            }
+            if ui.small_button("Film (L C R Ls Rs LFE)").clicked() {
+                map = soundcraft_playback::AudioConfig::preset_film_51();
+                changed = true;
+            }
+            if ui.small_button("5.0 (No LFE)").clicked() {
+                map = soundcraft_playback::AudioConfig::preset_50();
+                changed = true;
+            }
+            if !map.is_empty() && ui.small_button(crate::localization::text("Reset")).clicked() {
+                map.clear();
+                changed = true;
+            }
+        });
+        let names = ["L", "R", "C", "LFE", "Ls", "Rs", "Lss", "Rss", "Lrs", "Rrs", "Ltf", "Rtf", "Ltr", "Rtr", "Lw", "Rw"];
+        egui::Grid::new("output_map_grid").num_columns(2).striped(true).show(ui, |ui| {
+            for c in 0..nch {
+                let label = names.get(c).copied().unwrap_or("Ch");
+                ui.label(format!("{label} (ch {})", c + 1));
+                let cur: Option<usize> = if map.is_empty() { Some(c) } else { map.get(c).copied().flatten() };
+                let cur_text = cur.map_or_else(|| "Off".to_string(), |d| format!("Out {}", d + 1));
+                craft_ui::ComboBox::from_id_salt(("out_map", c)).selected_text(cur_text).show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), "Off").clicked() {
+                        if map.len() < nch {
+                            map.resize(nch, None);
+                            for (i, slot) in map.iter_mut().enumerate() {
+                                if *slot == Some(i) || i >= app.ui.audio.output_map.len() {
+                                    *slot = Some(i);
+                                }
+                            }
+                        }
+                        if let Some(slot) = map.get_mut(c) {
+                            *slot = None;
+                        }
+                        changed = true;
+                    }
+                    for d in 0..16 {
+                        if ui.selectable_label(cur == Some(d), format!("Out {}", d + 1)).clicked() {
+                            if map.len() < nch {
+                                let old_len = map.len();
+                                map.resize(nch, None);
+                                for (i, slot) in map.iter_mut().enumerate().skip(old_len) {
+                                    *slot = Some(i);
+                                }
+                            }
+                            if let Some(slot) = map.get_mut(c) {
+                                *slot = Some(d);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if changed {
+            app.ui.audio.output_map = map.clone();
+            if let Some(p) = &app.player {
+                p.set_output_map(map);
+            }
+        }
     });
     app.ui.show_io_setup = open;
 }

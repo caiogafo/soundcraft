@@ -22,6 +22,30 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     }
 }
 
+/// Scroll just enough to keep `id` inside the visible Edit window rows.
+pub(super) fn ensure_track_visible(app: &mut SoundApp, id: TrackId, view_h: f32) {
+    let s = app.engine.session();
+    let (mut top, mut bottom, mut total, mut found) = (0.0, 0.0, 0.0, false);
+    for t in s.tracks.iter().filter(|t| in_edit_window(s, t)) {
+        let step = track_height(t) + 1.0;
+        if t.id == id {
+            top = total;
+            bottom = total + step;
+            found = true;
+        }
+        total += step;
+    }
+    if found {
+        let l = &mut app.edit_layout;
+        l.content_h = total;
+        if top < l.scroll_y {
+            l.scroll_by(top - l.scroll_y, view_h);
+        } else if bottom > l.scroll_y + view_h {
+            l.scroll_by(bottom - (l.scroll_y + view_h), view_h);
+        }
+    }
+}
+
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
     let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };

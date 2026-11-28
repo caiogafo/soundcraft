@@ -205,11 +205,12 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
 
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let tid = id.0;
-    let items: [(&str, &str); 10] = [
+    let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
         ("Make Inactive", "track.make_inactive"),
         ("Hide", "track.hide"),
+        ("Hide and Make Inactive", "track.hide_and_make_inactive"),
         ("Delete", "track.delete"),
         ("Split into Mono", "track.split_into_mono"),
         ("Commit...", "track.commit"),

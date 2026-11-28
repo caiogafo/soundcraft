@@ -394,7 +394,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Pro Tools' Command+Control+F applies the last crossfade shape
         // without opening the Fades dialog. SoundCraft's existing fade
         // command applies the default/last-compatible shape to the selection.
-        Key::F if m.command && m.ctrl && !m.alt && !m.shift => {
+        Key::F if mac && m.command && m.ctrl && !m.alt && !m.shift => {
             let _ = app.run("edit.fades_create", json!({}));
             true
         }
@@ -516,7 +516,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
                 && let Some(id) = result["id"].as_u64()
                 && let Some(marker) = app.engine.session().markers.iter().find(|m| m.id.0 == id)
             {
-                app.dialogs.open_rename_marker(marker.id, &marker.name);
+                app.dialogs.open_rename_marker(marker.id, &marker.name, &marker.comments);
             }
             true
         }
@@ -539,7 +539,11 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             true
         }
         Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 if plain => {
-            let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
+            let tool = tool_key(app, key);
+            if key == Key::F6 && tool == "trim" && app.engine.session().edit.tool == soundcraft_model::Tool::Trim {
+                app.ui.trim_tce = !app.ui.trim_tce;
+            }
+            let _ = app.run("edit.tool", json!({"tool": tool}));
             true
         }
         // Pro Tools' computer-keyboard tool family (the keypad cannot be separated
@@ -635,7 +639,7 @@ fn numpad_shortcut(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> boo
                     && let Some(id) = result["id"].as_u64()
                     && let Some(marker) = app.engine.session().markers.iter().find(|mk| mk.id.0 == id)
                 {
-                    app.dialogs.open_rename_marker(marker.id, &marker.name);
+                    app.dialogs.open_rename_marker(marker.id, &marker.name, &marker.comments);
                 }
                 return true;
             }
@@ -1255,7 +1259,8 @@ fn move_selected_clip_anchor(app: &mut SoundApp, key: Key) {
         let Some(id) = s.edit.selected_clips.first() else { return };
         let Some((_, clip)) = s.find_clip(*id) else { return };
         match key {
-            Key::Y | Key::H => at,
+            Key::Y => 0,
+            Key::H => at,
             Key::U | Key::J => at.saturating_sub(clip.sync_point),
             Key::I | Key::K => at.saturating_sub(clip.length),
             _ => return,
@@ -1296,6 +1301,7 @@ fn move_selection_track(app: &mut SoundApp, dir: i64) {
     if let Some(t) = visible.get(j) {
         let sel = s.edit.selection;
         let _ = app.run("edit.select", json!({"tracks": [t], "start": sel.start, "end": sel.end, "exact": true}));
+        app.edit_layout.ensure_visible = Some(soundcraft_model::TrackId(*t));
     }
 }
 

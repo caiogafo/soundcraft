@@ -156,6 +156,12 @@ pub struct UiState {
     pub show_rtp: bool,
     pub show_score: bool,
     pub show_search: bool,
+    /// When true, the Trim tool (and Smart Tool edge trim) performs Time Compression/Expansion (TCE).
+    #[serde(default)]
+    pub trim_tce: bool,
+    /// Toolbar section IDs hidden by the user (e.g. "tempo_meter", "zoom", "counters", ...).
+    #[serde(default = "default_toolbar_hidden")]
+    pub toolbar_hidden: Vec<String>,
     /// Window › Video, Window › Video Universe, timecode burn-in in the Video window.
     pub show_video: bool,
     pub show_video_universe: bool,
@@ -171,6 +177,10 @@ pub struct UiState {
     pub window_size: [f32; 2],
     pub window_maximized: bool,
     pub ui_scale: f32,
+}
+
+fn default_toolbar_hidden() -> Vec<String> {
+    vec!["tempo_meter".into()]
 }
 
 impl Default for UiState {
@@ -236,6 +246,8 @@ impl Default for UiState {
             show_rtp: false,
             show_score: false,
             show_search: false,
+            trim_tce: false,
+            toolbar_hidden: default_toolbar_hidden(),
             show_video: false,
             show_video_universe: false,
             video_burn_in: false,

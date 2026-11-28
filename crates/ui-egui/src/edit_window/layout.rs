@@ -61,6 +61,8 @@ pub struct EditLayout {
     pub last_follow_to: Option<Samples>,
     #[serde(skip)]
     pub scroll_carry: f64,
+    #[serde(skip)]
+    pub ensure_visible: Option<super::TrackId>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,

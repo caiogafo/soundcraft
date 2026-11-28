@@ -362,24 +362,6 @@ fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
 }
 
-/// Track › Instrument: the instrument picker for the selected instrument track (#374).
-fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    match instrument_track(app.engine.session()) {
-        Some(id) => {
-            ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
-        }
-        None => {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
-                .on_disabled_hover_text(crate::localization::text("Select an instrument track"));
-        }
-    }
-}
-
-/// The first selected instrument track, in track order.
-fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
-    s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Instrument && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id)
-}
-
 fn is_music_menu(path: &str) -> bool {
     path.contains("MIDI")
         || path.contains("Score")
@@ -457,6 +439,7 @@ fn preferences_menu_enabled(app: &SoundApp) -> bool {
 
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     let e = &app.engine.session().edit;
+    let leaf = path.rsplit(" > ").next().unwrap_or("");
     match id {
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
@@ -468,16 +451,107 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.tab_to_transient") => e.tab_to_transient,
         Some("options.automation_follows_edit") => e.automation_follows_edit,
         Some("options.markers_follow_edit") => e.markers_follow_edit,
+        Some("options.layered_editing") => e.layered_editing,
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.destructive_record") => e.record_mode == "destructive",
+        Some("options.trackpunch") => e.record_mode == "trackpunch",
+        Some("options.destructive_punch") => e.flag("options.destructive_punch"),
+        Some("options.transport_online") => e.flag("options.transport_online"),
+        Some("options.dynamic_transport") => e.flag("options.dynamic_transport"),
+        Some("options.auto_spot_clips") => e.flag("options.auto_spot_clips"),
+        Some("options.keyboard_lock") => e.flag("options.edit_tool_mode_keyboard_lock"),
+        Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
+        Some("options.video_online") => e.flag("options.video_online"),
+        Some("options.calibration_mode") => e.flag("options.calibration_mode"),
+        Some("options.marker_target_follows_selection") => e.flag("options.marker_target_follows_first_selected_track"),
+        Some("options.scrolling") => {
+            let mode = match leaf {
+                "No Scrolling" => "none",
+                "After Playback" => "after_playback",
+                "Continuous" => "continuous",
+                "Center Playhead" => "center",
+                _ => "page",
+            };
+            e.scrolling == mode
+        }
+        Some("options.solo_mode") => {
+            if leaf.starts_with("X-OR") {
+                e.solo_mode.ends_with("+xor")
+            } else if leaf.starts_with("AFL") {
+                e.solo_mode.starts_with("afl")
+            } else if leaf.starts_with("PFL") {
+                e.solo_mode.starts_with("pfl")
+            } else {
+                e.solo_mode.starts_with("sip")
+            }
+        }
+        Some("view.grid_lines") => e.grid_lines,
+        Some("view.narrow_mix") => app.ui.narrow_mix,
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
+        Some("view.edit_comments") => e.flag("edit_view.comments"),
+        Some("view.edit_inserts_ae") => e.flag("edit_view.inserts_ae"),
+        Some("view.edit_inserts_fj") => e.flag("edit_view.inserts_fj"),
+        Some("view.edit_sends_ae") => e.flag("edit_view.sends_ae"),
+        Some("view.edit_sends_fj") => e.flag("edit_view.sends_fj"),
+        Some("view.edit_io") => e.flag("edit_view.io"),
+        Some("view.edit_object") => e.flag("edit_view.object"),
+        Some("view.edit_realtime_properties") => e.flag("edit_view.realtime_properties"),
+        Some("view.edit_track_color") => e.flag("edit_view.track_color"),
+        Some("view.edit_marker_controls") => e.flag("edit_view.marker_controls"),
+        Some("view.edit_pinned_tracks") => e.flag("edit_view.pinned_tracks"),
+        Some("view.track_number") => e.flag("edit_view.track_number"),
+        Some("view.marker_track_lane") => e.flag("view.marker.track_lane"),
+        Some("view.marker_ruler_lines") => e.flag("view.marker.ruler_lines"),
+        Some("view.marker_folder_lines") => e.flag("view.marker.folder_lines"),
+        Some("view.marker_comments") => e.flag("view.marker.comments"),
+        Some("view.marker_ruler_lane_color") => e.flag("view.marker.ruler_lane_color"),
+        Some("view.marker_track_lane_color") => e.flag("view.marker.track_lane_color"),
+        Some("view.clip_sync_point") => e.flag("view.clip.sync_point"),
+        Some("view.clip_processing_state") => e.flag("view.clip.processing_state"),
+        Some("view.clip_name") => e.flag("view.clip.name"),
+        Some("view.clip_channel_name") => e.flag("view.clip.channel_name"),
+        Some("view.clip_scene_take") => e.flag("view.clip.scene_take"),
+        Some("view.clip_rating") => e.flag("view.clip.rating"),
+        Some("view.clip_overlap_shadows") => e.flag("view.clip.overlap_shadows"),
+        Some("view.clip_transparency") => e.flag("view.clip.transparency"),
+        Some("view.clip_overwrite_indicator") => e.flag("view.clip.overwrite_indicator"),
+        Some("view.clip_copy_move_indicators") => e.flag("view.clip.copy_move_indicators"),
+        Some("view.clip_gain_line") => e.flag("view.clip.gain_line"),
+        Some("view.clip_gain_info") => e.flag("view.clip.gain_info"),
+        Some("view.clip_effects_status") => e.flag("view.clip.effects_status"),
+        Some("view.clip_all_channels") => e.flag("view.clip.all_channels"),
+        Some("view.waveform_rectified") => e.flag("waveform.rectified"),
+        Some("view.waveform_outlines") => e.flag("waveform.outlines"),
+        Some("view.waveform_overlapped_crossfades") => e.flag("waveform.overlapped_crossfades"),
+        Some("view.waveform_peak") => !e.flag("waveform.power"),
+        Some("view.waveform_power") => e.flag("waveform.power"),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
         Some("window.edit") => app.ui.window == MainWindow::Edit,
+        Some("window.mix_separate") => app.ui.mix_separate,
         Some("window.track_list") => app.ui.show_tracks_list,
         Some("window.clip_list_view") | Some("window.clip_list") => app.ui.show_clip_list,
         Some("window.narrow_mix") => app.ui.narrow_mix,
+        Some("window.transport") => app.ui.show_transport,
+        Some("window.memory_locations") => app.ui.show_memory_locations,
+        Some("window.big_counter") => app.ui.show_big_counter,
+        Some("window.undo_history") => app.ui.show_undo_history,
+        Some("window.session_info") => app.ui.show_session_info,
+        Some("window.audio_health") => app.ui.show_audio_health,
+        Some("window.universe") => app.ui.show_universe,
+        Some("window.video") => app.ui.show_video,
+        Some("window.disk_usage") => app.ui.show_disk_usage,
+        Some("window.system_usage") => app.ui.show_system_usage,
+        Some("window.task_manager") => app.ui.show_task_manager,
+        Some("window.metadata") => app.ui.show_metadata,
+        Some("window.clip_effects") => app.ui.show_clip_effects,
+        Some("window.workspace") => app.ui.show_workspace,
+        Some("window.configurations") => app.ui.show_configurations,
+        Some("window.io_setup") => app.ui.show_io_setup,
+        Some("window.playback_engine") => app.ui.show_playback_engine,
+        Some("window.shortcuts") => app.ui.show_shortcuts,
         Some("window.renderer") => app.extra.show_renderer,
         Some("window.ai_assistant") => app.extra.show_ai_assistant,
         Some("window.ui_customization") => app.extra.show_ui_customization,

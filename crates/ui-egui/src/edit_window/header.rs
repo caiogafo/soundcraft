@@ -656,15 +656,32 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
+        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
         if vol.clicked() && alt && m.volume_db.abs() > f32::EPSILON {
             // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
             let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
+        } else if vol.dragged() {
+            let dy = vol.drag_delta().y;
+            if dy != 0.0 {
+                let scale = if fine { 0.05 } else { 0.35 };
+                let db = (m.volume_db - dy * scale).clamp(-144.0, 12.0);
+                app.gesture = Some(Gesture::Fader { track: id, start_db: m.volume_db });
+                let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+            }
         }
-        if let Some(resp) = &pan_resp
-            && resp.clicked()
-            && alt
-        {
-            reset_pan(app, track);
+        if let Some(resp) = &pan_resp {
+            if resp.clicked() && alt {
+                reset_pan(app, track);
+            } else if resp.dragged() {
+                let d = resp.drag_delta();
+                let delta = d.x - d.y;
+                if delta != 0.0 {
+                    let scale = if fine { 0.002 } else { 0.01 };
+                    let cur = m.pan.first().copied().unwrap_or(0.0);
+                    let pan = (cur + delta * scale).clamp(-1.0, 1.0);
+                    let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": pan, "index": 0}), &format!("pan:{}", id.0));
+                }
+            }
         }
         for (y, label, value) in [(7.5, "vol", vol_text), (22.0, "pan", pan)] {
             ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, label, bold(10.0), ink);
@@ -681,7 +698,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
 /// and paints nothing otherwise, so an untouched column looks the same as before.
 fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str) -> egui::Response {
-    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(r, id, Sense::click_and_drag()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
         ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));

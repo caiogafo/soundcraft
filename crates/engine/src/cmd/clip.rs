@@ -147,6 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             elastic
         ),
         cmd!("clip.remove_warp", "Remove Warp", ["Clip"], None, "{clips?}", has_selection, remove_warp),
+        cmd!("clip.tce_trim", "TCE Trim", ["Clip"], None, "{clip, start?, end?}", has_selection, tce_trim),
         cmd!(
             "clip.place_source",
             "Place Audio File",
@@ -265,6 +266,48 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"restored": n}))
+}
+
+/// Time Compression/Expansion (TCE) trim: time-stretch or compress an audio clip to a new
+/// start or end boundary without changing pitch.
+fn tce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = super::clip_id(p, "clip.tce_trim")?;
+    let start = position_param(e, "clip.tce_trim", p, "start")?;
+    let end = position_param(e, "clip.tce_trim", p, "end")?;
+    if start.is_none() && end.is_none() {
+        return Err(bad("clip.tce_trim", "pass `start` and/or `end`"));
+    }
+    let s = e.session_mut();
+    let (track, old) = s
+        .find_clip(id)
+        .filter(|(_, c)| !c.edit_locked && c.is_audio() && c.length > 0)
+        .map(|(t, c)| (t, c.clone()))
+        .ok_or_else(|| bad("clip.tce_trim", "audio clip not found or edit-locked"))?;
+    let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+    let lo = others.clone().filter(|c| c.start < old.start).map(soundcraft_model::Clip::end).max().unwrap_or(0).max(0);
+    let hi = others.filter(|c| c.start > old.start).map(|c| c.start).min().unwrap_or(Samples::MAX);
+    let mut new_start = start.map_or(old.start, |v| v.clamp(lo.min(old.start), old.end().saturating_sub(1)));
+    let mut new_end = end.map_or(old.end(), |v| v.clamp(new_start.saturating_add(1), hi.max(old.end())));
+    let min_len = (old.length / 10).max(1);
+    let max_len = old.length.saturating_mul(10);
+    let new_len = new_end.saturating_sub(new_start).clamp(min_len, max_len);
+    if start.is_some() && end.is_none() {
+        new_start = new_end.saturating_sub(new_len).max(0);
+    } else {
+        new_end = new_start.saturating_add(new_len);
+    }
+    let final_len = new_end.saturating_sub(new_start).max(1);
+    let Some(src) = super::more_util::render_stretched(s, "clip.tce_trim", &old, final_len)? else {
+        return Err(bad("clip.tce_trim", "source audio is offline"));
+    };
+    let mut nc = old;
+    nc.start = new_start;
+    nc.content = soundcraft_model::ClipContent::Audio { source: src, offset: 0 };
+    nc.length = final_len;
+    nc.stretch = 1.0;
+    nc.clamp_fades();
+    super::more_util::replace_clip(s, track, id, nc);
+    Ok(json!({"start": new_start, "end": new_end}))
 }
 
 /// The audio a warped clip was rendered from, while that file is still in the session.

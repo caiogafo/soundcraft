@@ -11,6 +11,7 @@ mod commands;
 mod control;
 mod files;
 mod input;
+mod media_stream;
 mod playback;
 mod plugins;
 
@@ -183,6 +184,7 @@ impl SoundApp {
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
+            media_stream::step(self, ctx);
             bounce::step(self, ctx);
             import::step(self, ctx);
             updates_ui::tick(self, ctx);

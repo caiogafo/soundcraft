@@ -175,7 +175,14 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
                     ui.close();
                 }
                 if ui.button(crate::localization::text("Clear…")).clicked() {
-                    let (clips, sources) = if whole { (vec![], vec![SourceId(id)]) } else { (vec![ClipId(id)], vec![]) };
+                    let (clips, sources) = if selected {
+                        let e = &app.engine.session().edit;
+                        (e.selected_clips.clone(), e.selected_sources.clone())
+                    } else if whole {
+                        (vec![], vec![SourceId(id)])
+                    } else {
+                        (vec![ClipId(id)], vec![])
+                    };
                     app.dialogs.open_clear(&app.engine, clips, sources);
                     ui.close();
                 }

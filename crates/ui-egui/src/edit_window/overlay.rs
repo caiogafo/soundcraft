@@ -72,23 +72,32 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         // two borrow disjoint fields.
         let pos = app.position();
         let cur = s.edit.zoom.scroll;
+        let continuous = matches!(s.edit.scrolling.as_str(), "continuous" | "center");
         let mode_follow = matches!(s.edit.scrolling.as_str(), "page" | "continuous" | "center");
         let visible = x >= tl.min.x && x <= tl.max.x;
         let layout = &mut app.edit_layout;
-        let (hold, follow_to) = follow_update(FollowFrame {
-            playing: true,
-            mode_follow,
-            playhead_visible: visible,
-            cur,
-            last_scroll: layout.last_scroll,
-            last_follow_to: layout.last_follow_to,
-            hold: layout.follow_hold,
-            pos,
-        });
+        let (hold, follow_to) = if continuous {
+            let half = (f64::from(tl.width()) * s.edit.zoom.samples_per_px * 0.5).round() as Samples;
+            let want = pos.saturating_sub(half).max(0);
+            (false, (want != cur).then_some(want))
+        } else {
+            follow_update(FollowFrame {
+                playing: true,
+                mode_follow,
+                playhead_visible: visible,
+                cur,
+                last_scroll: layout.last_scroll,
+                last_follow_to: layout.last_follow_to,
+                hold: layout.follow_hold,
+                pos,
+            })
+        };
         layout.follow_hold = hold;
         layout.last_scroll = cur;
         layout.last_follow_to = follow_to;
         scroll_to = follow_to;
+    } else {
+        app.edit_layout.follow_hold = false;
     }
     // Ghost of a clip move.
     if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at }) = &app.gesture

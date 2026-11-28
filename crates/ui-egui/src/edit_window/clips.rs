@@ -39,13 +39,13 @@ impl GridLines {
         let mut lines = Self::default();
         let view = Range::new(sample_at(s, tl, tl.min.x).max(0), sample_at(s, tl, tl.max.x));
         let sr = s.sample_rate;
-        // Bar lines always; grid lines when enabled and dense enough.
-        let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
-        let bar_px = bar.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
-        if bar_px > 6.0 {
-            lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
-        }
-        if s.edit.grid_lines {
+        // Show bar and grid lines only when Grid mode (and grid_lines) is active.
+        if s.edit.edit_mode.is_grid() && s.edit.grid_lines {
+            let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
+            let bar_px = bar.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
+            if bar_px > 6.0 {
+                lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
+            }
             let step_px = s.edit.grid.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
             if s.edit.grid_clips_markers || step_px > 7.0 {
                 let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;

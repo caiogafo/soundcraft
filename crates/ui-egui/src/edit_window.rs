@@ -54,7 +54,7 @@ use rulers::{column_titles, draw_rulers, views_button};
 pub use scroll::zoom_toggle;
 #[cfg(test)]
 use scroll::{FollowFrame, follow_update};
-use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
+use scroll::{ensure_track_visible, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use tracks::{click_track, height_targets, track_context_menu};
 use tracks::{in_edit_window, track_row};
 use universe::universe;
@@ -117,11 +117,15 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     );
 }
 
+fn is_music_ruler(id: &str) -> bool {
+    matches!(id, "bars_beats" | "tempo" | "meter" | "tempo_editor")
+}
+
 pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     let session = app.engine.session();
-    let mut ruler_height_total = session.edit.rulers.iter().map(|ruler| ruler_height(ruler)).sum::<f32>();
+    let mut ruler_height_total = session.edit.rulers.iter().filter(|r| !is_music_ruler(r)).map(|ruler| ruler_height(ruler)).sum::<f32>();
     if session.edit.flag("view.ruler.tempo_editor") && session.edit.rulers.iter().any(|ruler| ruler == "tempo") {
-        ruler_height_total += ruler_height("tempo_editor");
+        let _ = &mut ruler_height_total;
     }
     let minimum = vec2(header_width(&edit_columns(session)) + 64.0, ruler_height_total + 100.0);
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
@@ -131,13 +135,7 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
 fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
-    let rulers: Vec<String> = app.engine.session().edit.rulers.clone();
-    let mut rulers = rulers;
-    if app.engine.session().edit.flag("view.ruler.tempo_editor")
-        && let Some(i) = rulers.iter().position(|r| r == "tempo")
-    {
-        rulers.insert(i + 1, "tempo_editor".into());
-    }
+    let rulers: Vec<String> = app.engine.session().edit.rulers.iter().filter(|r| !is_music_ruler(r)).cloned().collect();
     let cols = edit_columns(app.engine.session());
     let titles_h = if cols.is_empty() { 0.0 } else { COLUMN_TITLES_H };
     let rulers_h = rulers.iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;
@@ -155,6 +153,9 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     column_titles(ui, rulers_rect, &cols);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
+    }
+    if let Some(id) = app.edit_layout.ensure_visible.take() {
+        ensure_track_visible(app, id, tl.height());
     }
     // Tracks.
     let mut y = tl.min.y - app.edit_layout.scroll_y;

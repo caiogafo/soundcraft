@@ -88,6 +88,8 @@ pub(crate) struct AudioState {
     pub(crate) unsent: MeterSnapshot,
     /// Deleted tracks still to drop from the shared snapshot (it was locked when they went).
     forget_shared: Vec<TrackId>,
+    /// Render-channel -> physical-output-channel map (`None` mutes that channel).
+    output_map: Vec<Option<usize>>,
 }
 
 fn new_engine(sr: f32) -> MixEngine {
@@ -127,6 +129,7 @@ impl AudioState {
             recording: false,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
+            output_map: Vec::new(),
         }
     }
 
@@ -145,6 +148,7 @@ impl AudioState {
                     self.forget_meters();
                 }
                 Cmd::Recording(r) => self.recording = r,
+                Cmd::OutputMap(map) => self.output_map = map,
                 Cmd::Session(s, instances) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
@@ -312,15 +316,24 @@ impl AudioState {
                 let b = if i0 + 1 < self.pending_len { ch.and_then(|v| v.get(i0 + 1)).copied().unwrap_or(a) } else { a };
                 a * (1.0 - fr) + b * fr
             };
-            write_frame(frame, channels, nch, sounding, &self.fold, sample);
+            write_frame(frame, channels, nch, sounding, &self.fold, &self.output_map, sample);
             self.read += step;
         }
     }
 }
 
 /// Write one device frame from `nch` rendered channels: fold surround to stereo (a mono device
-/// averages the two sides), or copy the channels straight through. `sample(c)` is channel `c`.
-fn write_frame(frame: &mut [f32], channels: usize, nch: usize, sounding: bool, fold: &[(f32, f32)], sample: impl Fn(usize) -> f32) {
+/// averages the two sides), or copy the channels straight through (respecting `output_map` when
+/// non-empty). `sample(c)` is channel `c`.
+fn write_frame(
+    frame: &mut [f32],
+    channels: usize,
+    nch: usize,
+    sounding: bool,
+    fold: &[(f32, f32)],
+    output_map: &[Option<usize>],
+    sample: impl Fn(usize) -> f32,
+) {
     if channels < nch {
         // Fold surround to stereo first; a mono device averages the two sides.
         let (mut l, mut r) = (0.0f32, 0.0f32);
@@ -343,9 +356,22 @@ fn write_frame(frame: &mut [f32], channels: usize, nch: usize, sounding: bool, f
                 _ => 0.0,
             };
         }
-    } else {
+    } else if output_map.is_empty() {
         for (c, o) in frame.iter_mut().enumerate() {
             *o = if c < nch.max(1) && sounding { out_sample(sample(c)) } else { 0.0 };
+        }
+    } else {
+        for o in frame.iter_mut() {
+            *o = 0.0;
+        }
+        if sounding {
+            for c in 0..nch.max(1) {
+                if let Some(Some(dest)) = output_map.get(c).copied()
+                    && let Some(slot) = frame.get_mut(dest)
+                {
+                    *slot = out_sample(*slot + sample(c));
+                }
+            }
         }
     }
 }

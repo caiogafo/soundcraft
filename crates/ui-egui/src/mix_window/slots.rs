@@ -139,8 +139,27 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
                     }
                 }
             }
-        } else if !app.ui.plugin_windows.contains(&(id, slot)) {
-            app.ui.plugin_windows.push((id, slot));
+        } else {
+            let third_party = ins.as_ref().is_some_and(|i| soundcraft_mix::is_third_party(&i.plugin));
+            if third_party
+                && let Some(p) = &app.player
+                && p.has_editor(id, slot)
+            {
+                if p.editor_open(id, slot) {
+                    p.close_editor(id, slot);
+                    return;
+                }
+                match p.open_editor(id, slot) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        let reason = crate::localization::error_text(&e.to_string());
+                        app.ui.status = format!("{name}: {reason}");
+                    }
+                }
+            }
+            if !app.ui.plugin_windows.contains(&(id, slot)) {
+                app.ui.plugin_windows.push((id, slot));
+            }
         }
     }
     let cmd = if ui.ctx().os().is_mac() { "Control" } else { "Start" };

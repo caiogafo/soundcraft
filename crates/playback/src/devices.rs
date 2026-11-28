@@ -32,6 +32,26 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Optional render-channel -> physical-output-channel map (`None` mutes that channel).
+    /// Empty means 1-to-1 identity mapping.
+    pub output_map: Vec<Option<usize>>,
+}
+
+impl AudioConfig {
+    /// Standard 5.1 SMPTE order: L, R, C, LFE, Ls, Rs -> outputs 1..6.
+    pub fn preset_smpte_51() -> Vec<Option<usize>> {
+        vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]
+    }
+
+    /// Cinema/Film 5.1 order (L, C, R, Ls, Rs, LFE) from SMPTE render channels.
+    pub fn preset_film_51() -> Vec<Option<usize>> {
+        vec![Some(0), Some(2), Some(1), Some(5), Some(3), Some(4)]
+    }
+
+    /// 5.0 output (L, R, C, Ls, Rs -> outputs 1..5, LFE muted).
+    pub fn preset_50() -> Vec<Option<usize>> {
+        vec![Some(0), Some(1), Some(2), None, Some(3), Some(4)]
+    }
 }
 
 /// One device as the settings window lists it.

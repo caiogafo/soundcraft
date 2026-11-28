@@ -27,7 +27,10 @@ pub use midi::{export_midi, import_midi_bytes};
 pub use record::{Recording, Take, add_recording, live_span, place_recording};
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
-pub use session::{load_offline_sources, open_session, save_copy, save_session, save_session_copy};
+pub use session::{
+    decode_streaming_file, load_offline_sources, next_streaming_candidate, open_session, reload_track_sources, save_copy, save_session,
+    save_session_copy, trim_distant_sources, unload_inactive_sources,
+};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
@@ -331,6 +334,14 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
 /// bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
+/// Output channel layout override for [`Bounce::new_folded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BounceFold {
+    None,
+    Stereo,
+    Surround50,
+}
+
 pub struct Bounce {
     session: Arc<Session>,
     path: PathBuf,
@@ -338,6 +349,7 @@ pub struct Bounce {
     range: Range,
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
+    drop_lfe: bool,
     normalize: bool,
     /// Measuring the peak to normalize to, the first of two passes.
     measuring: bool,
@@ -379,10 +391,28 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
+        let mode = if fold_stereo { BounceFold::Stereo } else { BounceFold::None };
+        Self::new_folded(s, path, r, opts, bus, normalize, mode)
+    }
+
+    /// Starts a bounce with an explicit [`BounceFold`] (`None`, `Stereo`, or `Surround50`).
+    pub fn new_folded(
+        s: Arc<Session>,
+        path: &Path,
+        r: Range,
+        opts: &EncodeOptions,
+        bus: Option<BusId>,
+        normalize: bool,
+        fold_mode: BounceFold,
+    ) -> Result<Bounce> {
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
         }
-        let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        let (fmt, mut channels, fold) = bounce_layout(&s, bus, fold_mode == BounceFold::Stereo);
+        let drop_lfe = fold_mode == BounceFold::Surround50 && channels >= 6;
+        if drop_lfe {
+            channels = 5;
+        }
         let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
         let part = path.with_file_name(format!("{name}.part"));
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
@@ -393,7 +423,8 @@ impl Bounce {
         opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start));
         // The speakers of the format's channels (none for Ambisonics), for the WAV speaker mask.
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
-        let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(fmt.channel_mask(), wide));
+        let mask = if drop_lfe { 0x37 } else { fmt.channel_mask() };
+        let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(mask, wide));
         let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
             let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, s.sample_rate.hz(), wide)?;
             enc.check_room(u64::try_from(r.len()).unwrap_or(0))?;
@@ -412,6 +443,7 @@ impl Bounce {
             range: r,
             bus,
             fold,
+            drop_lfe,
             normalize,
             measuring: normalize,
             render,
@@ -448,7 +480,7 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    fill(&mut self.block, chunk, n, self.fold, self.gain);
+                    fill(&mut self.block, chunk, n, self.fold, self.drop_lfe, self.gain);
                     self.done += n;
                     self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
                     if !self.measuring {
@@ -586,10 +618,20 @@ fn bounce_layout(s: &Session, bus: Option<BusId>, fold_stereo: bool) -> (Channel
     if fold_stereo && nch > 2 { (ChannelFormat::Stereo, 2, Some(fmt)) } else { (fmt, nch, None) }
 }
 
-/// The first `n` frames of `chunk`, folded down from `fold` when set and scaled by `gain`.
-fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<ChannelFormat>, gain: f32) {
+/// The first `n` frames of `chunk`, folded down from `fold` when set (or 5.0 without LFE) and scaled by `gain`.
+fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<ChannelFormat>, drop_lfe: bool, gain: f32) {
     let folded = fold.map(|from| soundcraft_mix::fold_down_stereo(from, chunk));
     let src = folded.as_deref().unwrap_or(chunk);
+    if drop_lfe && src.len() >= 6 {
+        block.resize_with(5, Vec::new);
+        for (dst_idx, &src_idx) in [0usize, 1, 2, 4, 5].iter().enumerate() {
+            if let (Some(d), Some(c)) = (block.get_mut(dst_idx), src.get(src_idx)) {
+                d.clear();
+                d.extend(c.iter().take(n).map(|v| v * gain));
+            }
+        }
+        return;
+    }
     block.resize_with(src.len(), Vec::new);
     for (d, c) in block.iter_mut().zip(src) {
         d.clear();

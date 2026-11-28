@@ -42,13 +42,35 @@ pub fn specs() -> Vec<CommandSpec> {
             duplicate
         ),
         cmd!("track.split_into_mono", "Split into Mono", ["Track"], None, "{tracks?}", has_selection, split_mono),
-        cmd!("track.make_inactive", "Make Inactive", ["Track"], None, "{tracks?, inactive?: bool}", has_selection, |e, p| flag(
-            e,
-            p,
-            "track.make_inactive",
-            |t, v| t.inactive = v,
-            |t| t.inactive
-        )),
+        cmd!("track.make_inactive", "Make Inactive", ["Track"], None, "{tracks?, inactive?: bool}", has_selection, |e, p| {
+            let tracks = tracks_required(e, "track.make_inactive", p)?;
+            let r = flag(e, p, "track.make_inactive", |t, v| t.inactive = v, |t| t.inactive)?;
+            crate::io::unload_inactive_sources(e);
+            crate::io::reload_track_sources(e, &tracks);
+            Ok(r)
+        }),
+        cmd!("track.hide_and_make_inactive", "Hide and Make Inactive", ["Track"], None, "{tracks?}", has_selection, |e, p| {
+            let tracks = tracks_required(e, "track.hide_and_make_inactive", p)?;
+            let make_off = {
+                let s = e.session();
+                tracks.iter().any(|id| s.track(*id).is_some_and(|t| !t.hidden || !t.inactive))
+            };
+            {
+                let s = e.session_mut();
+                for id in &tracks {
+                    if let Some(t) = s.track_mut(*id) {
+                        t.hidden = make_off;
+                        t.inactive = make_off;
+                    }
+                }
+            }
+            if make_off {
+                crate::io::unload_inactive_sources(e);
+            } else {
+                crate::io::reload_track_sources(e, &tracks);
+            }
+            Ok(json!({"hidden": make_off, "inactive": make_off}))
+        }),
         cmd!(
             "track.move_to_new_folder",
             "Move to New Folder...",
