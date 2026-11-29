@@ -11,7 +11,7 @@ mod ai_window;
 mod clips;
 mod history;
 mod memory;
-mod plugins;
+pub(crate) mod plugins;
 mod tracks;
 mod transport;
 

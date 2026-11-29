@@ -312,6 +312,24 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 if root.path == "AudioSuite" {
+                                    ui.menu_button("SoundCraft Suite", |ui| {
+                                        for (label, id) in [
+                                            ("Spectral De-Noise (Learn)", "spectral_denoise"),
+                                            ("Spectral Sculptor", "spectral_sculptor"),
+                                            ("True-Peak Limiter", "true_peak_limiter"),
+                                            ("Vox Rider", "vox_rider"),
+                                            ("Wave Rider", "wave_rider"),
+                                            ("De-Click", "declick"),
+                                            ("Mouth De-Click", "mouth_declick"),
+                                            ("De-Esser", "de_esser"),
+                                            ("Studio Hall", "hall_reverb"),
+                                        ] {
+                                            if ui.button(label).clicked() {
+                                                app.ui.audiosuite = Some(id.to_string());
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                     ui.separator();
                                     ui.label(
                                         egui::RichText::new(crate::localization::text("Processes selected clips offline")).small().color(t.text_dim),

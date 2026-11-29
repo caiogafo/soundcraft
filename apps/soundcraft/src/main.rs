@@ -223,7 +223,10 @@ fn main() -> eframe::Result {
         }
     }
 
-    let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    for key in ["edit_view.inserts_ae", "edit_view.sends_ae", "edit_view.io"] {
+        engine.session_mut().edit.flags.insert(key.to_string());
+    }
     let prefs = load_prefs(&env).unwrap_or_default();
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

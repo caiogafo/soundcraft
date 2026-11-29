@@ -209,6 +209,9 @@ pub(crate) fn parse_ptx(raw: &[u8], path: &Path) -> Result<Session> {
         s.add_marker(&m.name, kind, a, b);
     }
 
+    for key in ["edit_view.inserts_ae", "edit_view.sends_ae", "edit_view.io"] {
+        s.edit.flags.insert(key.to_string());
+    }
     Ok(s)
 }
 

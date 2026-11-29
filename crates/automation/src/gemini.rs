@@ -18,7 +18,8 @@ You can inspect the open DAW session, execute SoundCraft commands (tracks, volum
 and listen to attached audio excerpts. Available built-in plugins for `mix.insert_add` / `mix.insert_params` / `audiosuite.process`: \
 eq_1band, eq_7band, spectral_sculptor (freq, q, gain, harmonics, solo_band), compressor, expander_gate, de_esser, maximizer, \
 true_peak_limiter (drive, ceiling, release, lookahead, auto_release), vox_rider (target, range, speed, floor, output), \
-wave_rider (target, range, speed, floor, output), declick (sensitivity, width, strength), channel_strip, \
+wave_rider (target, range, speed, floor, output), declick (sensitivity, width, strength), mouth_declick (sensitivity, freq, strength), \
+spectral_denoise (threshold, reduction, smoothing, diff_only), channel_strip, \
 room_reverb, plate_reverb, hall_reverb (mix, pre_delay, decay, er_level, damping, low_cut, width), lkfs_meter (target, reset), \
 mod_delay, auto_pan, chorus, flanger, phaser, ring_mod, saturator, lofi, rectifier, subharmonic, pitch_shifter, time_shift, gain, trim. \
 When analyzing voice/dialogue audio, check for plosives, sibilance, breaths, room noise, \

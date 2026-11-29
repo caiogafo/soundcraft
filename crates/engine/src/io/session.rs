@@ -70,6 +70,9 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
         }
     }
     missing.extend(relink_videos(&mut s, links));
+    for key in ["edit_view.inserts_ae", "edit_view.sends_ae", "edit_view.io"] {
+        s.edit.flags.insert(key.to_string());
+    }
     s.folder = Some(dir);
     e.replace_session(s);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode

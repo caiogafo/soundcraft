@@ -233,6 +233,9 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => soundcraft_model::BitDepthSetting::Int24,
         };
     }
+    for key in ["edit_view.inserts_ae", "edit_view.sends_ae", "edit_view.io"] {
+        s.edit.flags.insert(key.to_string());
+    }
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))

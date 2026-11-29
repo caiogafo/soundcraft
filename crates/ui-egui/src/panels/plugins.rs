@@ -1,5 +1,15 @@
 use super::{Color32, Sense, SoundApp, Stroke, Tokens, Ui, json, mono, pos2, vec2};
 use crate::theme::regular;
+use std::collections::BTreeMap;
+
+pub(crate) fn plugin_default_width(id: &str) -> f32 {
+    match id {
+        "eq_7band" => 620.0,
+        "eq_1band" | "spectral_sculptor" => 480.0,
+        "lkfs_meter" => 360.0,
+        _ => 380.0,
+    }
+}
 
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from the list.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
@@ -15,12 +25,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         };
         let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { continue };
         let place = if instrument { "instrument".to_string() } else { char::from(b'a'.saturating_add(slot as u8)).to_string() };
-        let default_w = match info.id {
-            "eq_7band" => 620.0,
-            "eq_1band" | "spectral_sculptor" => 480.0,
-            "lkfs_meter" => 360.0,
-            _ => 380.0,
-        };
+        let default_w = plugin_default_width(info.id);
         let mut open = true;
         let shown = egui::Window::new(format!("{tname} · {place} · {}", info.name))
             .id(egui::Id::unique(("plugin", tid.0, slot)))
@@ -70,91 +75,19 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                 }
 
-                match info.id {
-                    "eq_7band" => {
-                        eq7_editor(app, ui, tid, slot, info, &ins);
-                        return;
-                    }
-                    "eq_1band" => {
-                        eq1_editor(app, ui, tid, slot, info, &ins);
-                        return;
-                    }
-                    "spectral_sculptor" => {
-                        spectral_editor(app, ui, tid, slot, info, &ins);
-                        return;
-                    }
-                    "lkfs_meter" => {
-                        lkfs_editor(app, ui, tid, slot, info, &ins);
-                        return;
-                    }
-                    _ => {}
+                let mut params = ins.params.clone();
+                let gr = app.meters.get(&tid).map_or(0.0, |m| m.gr);
+                let salt = tid.0.wrapping_mul(31).wrapping_add(slot as u64);
+                let localize = !soundcraft_mix::is_third_party(&ins.plugin);
+                if info.id == "spectral_denoise" {
+                    denoise_learn_bar(app, ui);
                 }
-
-                if matches!(
-                    info.id,
-                    "compressor" | "maximizer" | "true_peak_limiter" | "expander_gate" | "de_esser" | "vox_rider" | "wave_rider" | "declick"
-                ) {
-                    let gr = app.meters.get(&tid).map_or(0.0, |m| m.gr);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            dynamics_curve(ui, info.id, &ins);
-                        });
-                        gr_meter(ui, gr);
-                    });
-                    ui.add_space(4.0);
+                let changes = render_plugin_controls(ui, salt, info, &mut params, gr, app.is_playing(), localize);
+                if !changes.is_empty() {
+                    let map: serde_json::Map<String, serde_json::Value> = changes.into_iter().map(|(k, v)| (k, json!(v))).collect();
+                    let cmd = if instrument { "mix.instrument_params" } else { "mix.insert_params" };
+                    let _ = app.run(cmd, json!({"track": tid.0, "slot": slot, "params": map}));
                 }
-
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
-                    let mut knobs: Vec<&soundcraft_dsp::ParamInfo> = Vec::new();
-                    let mut others: Vec<&soundcraft_dsp::ParamInfo> = Vec::new();
-                    for p in info.params {
-                        if p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle {
-                            knobs.push(p);
-                        } else {
-                            others.push(p);
-                        }
-                    }
-                    if !others.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for p in &others {
-                                let v = ins.params.get(p.id).copied().unwrap_or(p.default);
-                                let mut x = v;
-                                let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
-                                if !p.choices.is_empty() {
-                                    let mut idx = x.round().max(0.0) as usize;
-                                    let selected = p.choices.get(idx).copied().unwrap_or("?");
-                                    let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
-                                    ui.label(label_text);
-                                    craft_ui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
-                                        for (i, c) in p.choices.iter().enumerate() {
-                                            let choice_text = if localize_params { crate::localization::text(c) } else { c };
-                                            ui.selectable_value(&mut idx, i, choice_text);
-                                        }
-                                    });
-                                    x = idx as f32;
-                                } else {
-                                    let mut on = x >= 0.5;
-                                    crate::widgets::checkbox(ui, &mut on, label_text);
-                                    x = if on { 1.0 } else { 0.0 };
-                                }
-                                if (x - v).abs() > 1e-6 {
-                                    set_param(app, tid, slot, instrument, p.id, x);
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        for p in &knobs {
-                            let v = ins.params.get(p.id).copied().unwrap_or(p.default);
-                            let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
-                            if let Some(next) = knob(ui, ("pk", tid.0, slot, p.id), label_text, p, v, Tokens::current().accent, 34.0) {
-                                set_param(app, tid, slot, instrument, p.id, next);
-                            }
-                        }
-                    });
-                });
             });
         if open && shown.is_some() {
             keep.push((tid, slot));
@@ -163,21 +96,111 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.plugin_windows = keep;
 }
 
-fn set_param(app: &mut SoundApp, tid: soundcraft_model::TrackId, slot: usize, instrument: bool, id: &str, value: f32) {
-    let cmd = if instrument { "mix.instrument_params" } else { "mix.insert_params" };
-    let _ = app.run(cmd, json!({"track": tid.0, "slot": slot, "params": {id: value}}));
+/// Shared visual plugin controls for both Insert/Instrument windows and AudioSuite.
+pub(crate) fn render_plugin_controls(
+    ui: &mut Ui,
+    salt: u64,
+    info: &soundcraft_dsp::PluginInfo,
+    params: &mut BTreeMap<String, f32>,
+    gr_db: f32,
+    playing: bool,
+    localize: bool,
+) -> Vec<(String, f32)> {
+    let mut changes = Vec::new();
+    match info.id {
+        "eq_7band" => {
+            eq7_editor(ui, salt, info, params, &mut changes);
+            return changes;
+        }
+        "eq_1band" => {
+            eq1_editor(ui, salt, info, params, &mut changes);
+            return changes;
+        }
+        "spectral_sculptor" => {
+            spectral_editor(ui, salt, info, params, &mut changes);
+            return changes;
+        }
+        "lkfs_meter" => {
+            lkfs_editor(ui, salt, info, params, playing, &mut changes);
+            return changes;
+        }
+        _ => {}
+    }
+
+    if matches!(info.id, "compressor" | "maximizer" | "true_peak_limiter" | "expander_gate" | "de_esser" | "vox_rider" | "wave_rider" | "declick") {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                dynamics_curve(ui, info.id, params);
+            });
+            gr_meter(ui, gr_db);
+        });
+        ui.add_space(4.0);
+    }
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut knobs: Vec<&soundcraft_dsp::ParamInfo> = Vec::new();
+        let mut others: Vec<&soundcraft_dsp::ParamInfo> = Vec::new();
+        for p in info.params {
+            if p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle {
+                knobs.push(p);
+            } else {
+                others.push(p);
+            }
+        }
+        if !others.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for p in &others {
+                    let v = param_val(params, info, p.id);
+                    let mut x = v;
+                    let label_text = if localize { crate::localization::text(p.name) } else { p.name };
+                    if !p.choices.is_empty() {
+                        let mut idx = x.round().max(0.0) as usize;
+                        let selected = p.choices.get(idx).copied().unwrap_or("?");
+                        let selected_text = if localize { crate::localization::text(selected) } else { selected };
+                        ui.label(label_text);
+                        craft_ui::ComboBox::from_id_salt(("pc", salt, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
+                            for (i, c) in p.choices.iter().enumerate() {
+                                let choice_text = if localize { crate::localization::text(c) } else { c };
+                                ui.selectable_value(&mut idx, i, choice_text);
+                            }
+                        });
+                        x = idx as f32;
+                    } else {
+                        let mut on = x >= 0.5;
+                        crate::widgets::checkbox(ui, &mut on, label_text);
+                        x = if on { 1.0 } else { 0.0 };
+                    }
+                    if (x - v).abs() > 1e-6 {
+                        push_change(params, &mut changes, p.id, x);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for p in &knobs {
+                let v = param_val(params, info, p.id);
+                let label_text = if localize { crate::localization::text(p.name) } else { p.name };
+                if let Some(next) = knob(ui, ("pk", salt, p.id), label_text, p, v, Tokens::current().accent, 34.0) {
+                    push_change(params, &mut changes, p.id, next);
+                }
+            }
+        });
+    });
+    changes
 }
 
-fn set_params(app: &mut SoundApp, tid: soundcraft_model::TrackId, slot: usize, updates: serde_json::Value) {
-    let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": updates}));
+fn push_change(params: &mut BTreeMap<String, f32>, changes: &mut Vec<(String, f32)>, id: &str, value: f32) {
+    params.insert(id.to_string(), value);
+    changes.push((id.to_string(), value));
 }
 
 fn find_param(info: &soundcraft_dsp::PluginInfo, id: &str) -> Option<&'static soundcraft_dsp::ParamInfo> {
     info.params.iter().find(|p| p.id == id)
 }
 
-fn param_val(ins: &soundcraft_model::Insert, info: &soundcraft_dsp::PluginInfo, id: &str) -> f32 {
-    ins.params.get(id).copied().unwrap_or_else(|| find_param(info, id).map_or(0.0, |p| p.default))
+fn param_val(params: &BTreeMap<String, f32>, info: &soundcraft_dsp::PluginInfo, id: &str) -> f32 {
+    params.get(id).copied().unwrap_or_else(|| find_param(info, id).map_or(0.0, |p| p.default))
 }
 
 /// Rotary knob with arc indicator, Alt-click reset, and value readout.
@@ -198,9 +221,7 @@ fn knob(
         let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
         let resp = resp.on_hover_text(format!("{label}: {}", info.format(value)));
         let norm = info.to_normalized(value);
-        if resp.clicked() && ui.input(|i| i.modifiers.alt) {
-            out = Some(info.default);
-        } else if resp.double_clicked() {
+        if (resp.clicked() && ui.input(|i| i.modifiers.alt)) || resp.double_clicked() {
             out = Some(info.default);
         } else if resp.dragged() {
             let dy = -resp.drag_delta().y;
@@ -219,7 +240,6 @@ fn knob(
         let p = ui.painter();
         p.circle_filled(c, rad, Color32::from_rgb(38, 42, 48));
         p.circle_stroke(c, rad, Stroke::new(1.5, Color32::from_rgb(70, 76, 86)));
-        // Arc track + active arc
         let arc_pts = |a0: f32, a1: f32, steps: usize, rr: f32| -> Vec<egui::Pos2> {
             (0..=steps)
                 .map(|i| {
@@ -277,14 +297,7 @@ fn draw_eq_grid(ui: &Ui, r: egui::Rect, max_db: f32) {
     }
 }
 
-fn eq1_editor(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    tid: soundcraft_model::TrackId,
-    slot: usize,
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
-) {
+fn eq1_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params: &mut BTreeMap<String, f32>, changes: &mut Vec<(String, f32)>) {
     let t = Tokens::current();
     let max_db = 18.0;
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(320.0), 170.0), Sense::click_and_drag());
@@ -292,8 +305,8 @@ fn eq1_editor(
 
     let n = 180;
     let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
-    let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let resp_db = soundcraft_dsp::eq1_response(&params, &freqs, 48_000.0);
+    let plist: Vec<(&str, f32)> = params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let resp_db = soundcraft_dsp::eq1_response(&plist, &freqs, 48_000.0);
     let pts: Vec<egui::Pos2> = resp_db.iter().enumerate().map(|(i, &db)| pos2(eq_freq_to_x(r, freqs[i]), eq_db_to_y(r, db, max_db))).collect();
     let zero_y = eq_db_to_y(r, 0.0, max_db);
     let mut fill = pts.clone();
@@ -302,9 +315,9 @@ fn eq1_editor(
     ui.painter().add(egui::Shape::convex_polygon(fill, Color32::from_rgba_unmultiplied(80, 155, 245, 40), Stroke::NONE));
     ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(110, 185, 255))));
 
-    let freq = param_val(ins, info, "freq");
-    let gain = param_val(ins, info, "gain");
-    let q = param_val(ins, info, "q");
+    let freq = param_val(params, info, "freq");
+    let gain = param_val(params, info, "gain");
+    let q = param_val(params, info, "q");
     let nx = eq_freq_to_x(r, freq);
     let ny = eq_db_to_y(r, gain, max_db);
     ui.painter().circle_filled(pos2(nx, ny), 6.0, Color32::from_rgb(110, 185, 255));
@@ -315,24 +328,25 @@ fn eq1_editor(
     {
         let nf = eq_x_to_freq(r, pos.x).clamp(20.0, 20_000.0);
         let ng = eq_y_to_db(r, pos.y, max_db).clamp(-24.0, 24.0);
-        set_params(app, tid, slot, json!({"freq": nf, "gain": ng}));
+        push_change(params, changes, "freq", nf);
+        push_change(params, changes, "gain", ng);
     }
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
             let nq = (q * (1.0 + scroll * 0.004)).clamp(0.1, 10.0);
-            set_param(app, tid, slot, false, "q", nq);
+            push_change(params, changes, "q", nq);
         }
     }
 
     ui.add_space(6.0);
     if let Some(tp) = find_param(info, "type") {
-        let cur = param_val(ins, info, "type").round() as usize;
+        let cur = param_val(params, info, "type").round() as usize;
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("TYPE").font(regular(10.0)).color(t.text_dim));
             for (idx, choice) in tp.choices.iter().enumerate() {
                 if ui.selectable_label(cur == idx, crate::localization::text(choice)).clicked() {
-                    set_param(app, tid, slot, false, "type", idx as f32);
+                    push_change(params, changes, "type", idx as f32);
                 }
             }
         });
@@ -346,23 +360,16 @@ fn eq1_editor(
             ("output_gain", "OUTPUT", t.accent),
         ] {
             if let Some(p) = find_param(info, pid) {
-                let v = param_val(ins, info, pid);
-                if let Some(next) = knob(ui, ("eq1", tid.0, slot, pid), lbl, p, v, col, 38.0) {
-                    set_param(app, tid, slot, false, pid, next);
+                let v = param_val(params, info, pid);
+                if let Some(next) = knob(ui, ("eq1", salt, pid), lbl, p, v, col, 38.0) {
+                    push_change(params, changes, pid, next);
                 }
             }
         }
     });
 }
 
-fn eq7_editor(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    tid: soundcraft_model::TrackId,
-    slot: usize,
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
-) {
+fn eq7_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params: &mut BTreeMap<String, f32>, changes: &mut Vec<(String, f32)>) {
     let t = Tokens::current();
     let max_db = 18.0;
     let bands: [(&str, &str, &str, Option<&str>, Color32); 7] = [
@@ -380,8 +387,8 @@ fn eq7_editor(
 
     let n = 220;
     let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
-    let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let resp_db = soundcraft_dsp::eq7_response(&params, &freqs, 48_000.0);
+    let plist: Vec<(&str, f32)> = params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let resp_db = soundcraft_dsp::eq7_response(&plist, &freqs, 48_000.0);
     let pts: Vec<egui::Pos2> = resp_db.iter().enumerate().map(|(i, &db)| pos2(eq_freq_to_x(r, freqs[i]), eq_db_to_y(r, db, max_db))).collect();
     let zero_y = eq_db_to_y(r, 0.0, max_db);
     let mut fill = pts.clone();
@@ -390,20 +397,20 @@ fn eq7_editor(
     ui.painter().add(egui::Shape::convex_polygon(fill, Color32::from_rgba_unmultiplied(120, 170, 220, 32), Stroke::NONE));
     ui.painter().add(egui::Shape::line(pts, Stroke::new(2.2, Color32::from_rgb(225, 235, 245))));
 
-    let drag_key = egui::Id::unique(("eq7_drag_band", tid.0, slot));
+    let drag_key = egui::Id::unique(("eq7_drag_band", salt));
     let mut active_band: Option<usize> = ui.ctx().memory(|m| m.data.get_temp(drag_key));
 
-    let node_pos = |idx: usize| -> egui::Pos2 {
+    let node_pos = |params: &BTreeMap<String, f32>, idx: usize| -> egui::Pos2 {
         let (_, f_id, g_id, _, _) = bands[idx];
-        let f = param_val(ins, info, f_id);
-        let y = if idx == 0 || idx == 6 { zero_y } else { eq_db_to_y(r, param_val(ins, info, g_id), max_db) };
+        let f = param_val(params, info, f_id);
+        let y = if idx == 0 || idx == 6 { zero_y } else { eq_db_to_y(r, param_val(params, info, g_id), max_db) };
         pos2(eq_freq_to_x(r, f), y)
     };
 
     if resp.drag_started()
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        active_band = (0..7).min_by(|&a, &b| node_pos(a).distance(pos).total_cmp(&node_pos(b).distance(pos)));
+        active_band = (0..7).min_by(|&a, &b| node_pos(params, a).distance(pos).total_cmp(&node_pos(params, b).distance(pos)));
         ui.ctx().memory_mut(|m| m.data.insert_temp(drag_key, active_band));
     }
     if resp.drag_stopped() {
@@ -418,11 +425,12 @@ fn eq7_editor(
         let nf = eq_x_to_freq(r, pos.x);
         if let Some(fp) = find_param(info, f_id) {
             let cf = nf.clamp(fp.min, fp.max);
+            push_change(params, changes, f_id, cf);
             if idx == 0 || idx == 6 {
-                set_params(app, tid, slot, json!({f_id: cf, g_id: 1.0}));
+                push_change(params, changes, g_id, 1.0);
             } else {
                 let ng = eq_y_to_db(r, pos.y, max_db).clamp(-24.0, 24.0);
-                set_params(app, tid, slot, json!({f_id: cf, g_id: ng}));
+                push_change(params, changes, g_id, ng);
             }
         }
     }
@@ -431,22 +439,22 @@ fn eq7_editor(
     {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1
-            && let Some(idx) = (0..7).min_by(|&a, &b| node_pos(a).distance(pos).total_cmp(&node_pos(b).distance(pos)))
+            && let Some(idx) = (0..7).min_by(|&a, &b| node_pos(params, a).distance(pos).total_cmp(&node_pos(params, b).distance(pos)))
             && let Some(q_id) = bands[idx].3
             && let Some(qp) = find_param(info, q_id)
         {
-            let cur_q = param_val(ins, info, q_id);
+            let cur_q = param_val(params, info, q_id);
             let nq = (cur_q * (1.0 + scroll * 0.004)).clamp(qp.min, qp.max);
-            set_param(app, tid, slot, false, q_id, nq);
+            push_change(params, changes, q_id, nq);
         }
     }
 
     for (idx, &(lbl, _, _, _, col)) in bands.iter().enumerate() {
-        let p = node_pos(idx);
+        let p = node_pos(params, idx);
         let active = if idx == 0 {
-            param_val(ins, info, "hpf_on") >= 0.5
+            param_val(params, info, "hpf_on") >= 0.5
         } else if idx == 6 {
-            param_val(ins, info, "lpf_on") >= 0.5
+            param_val(params, info, "lpf_on") >= 0.5
         } else {
             true
         };
@@ -457,12 +465,11 @@ fn eq7_editor(
     }
 
     ui.add_space(6.0);
-    // Input / HPF / LPF / Output top strip
     ui.horizontal(|ui| {
         if let Some(p) = find_param(info, "input_gain") {
-            let v = param_val(ins, info, "input_gain");
-            if let Some(next) = knob(ui, ("eq7", tid.0, slot, "in"), "INPUT", p, v, t.accent, 30.0) {
-                set_param(app, tid, slot, false, "input_gain", next);
+            let v = param_val(params, info, "input_gain");
+            if let Some(next) = knob(ui, ("eq7", salt, "in"), "INPUT", p, v, t.accent, 30.0) {
+                push_change(params, changes, "input_gain", next);
             }
         }
         ui.separator();
@@ -470,42 +477,42 @@ fn eq7_editor(
             [("HPF", "hpf_on", "hpf_freq", "hpf_slope", bands[0].4), ("LPF", "lpf_on", "lpf_freq", "lpf_slope", bands[6].4)]
         {
             ui.vertical(|ui| {
-                let mut on = param_val(ins, info, on_id) >= 0.5;
+                let mut on = param_val(params, info, on_id) >= 0.5;
                 if ui.selectable_label(on, lbl).clicked() {
                     on = !on;
-                    set_param(app, tid, slot, false, on_id, if on { 1.0 } else { 0.0 });
+                    push_change(params, changes, on_id, if on { 1.0 } else { 0.0 });
                 }
                 if let Some(sp) = find_param(info, slope_id) {
-                    let mut idx = param_val(ins, info, slope_id).round() as usize;
+                    let cur = param_val(params, info, slope_id).round() as usize;
+                    let mut idx = cur;
                     let sel = sp.choices.get(idx).copied().unwrap_or("12 dB/oct");
-                    craft_ui::ComboBox::from_id_salt(("eq7s", tid.0, slot, slope_id)).width(76.0).selected_text(sel).show_ui(ui, |ui| {
+                    craft_ui::ComboBox::from_id_salt(("eq7s", salt, slope_id)).width(76.0).selected_text(sel).show_ui(ui, |ui| {
                         for (i, c) in sp.choices.iter().enumerate() {
                             ui.selectable_value(&mut idx, i, *c);
                         }
                     });
-                    if idx != param_val(ins, info, slope_id).round() as usize {
-                        set_param(app, tid, slot, false, slope_id, idx as f32);
+                    if idx != cur {
+                        push_change(params, changes, slope_id, idx as f32);
                     }
                 }
             });
             if let Some(fp) = find_param(info, freq_id) {
-                let v = param_val(ins, info, freq_id);
-                if let Some(next) = knob(ui, ("eq7", tid.0, slot, freq_id), "FREQ", fp, v, col, 30.0) {
-                    set_param(app, tid, slot, false, freq_id, next);
+                let v = param_val(params, info, freq_id);
+                if let Some(next) = knob(ui, ("eq7", salt, freq_id), "FREQ", fp, v, col, 30.0) {
+                    push_change(params, changes, freq_id, next);
                 }
             }
             ui.separator();
         }
         if let Some(p) = find_param(info, "output_gain") {
-            let v = param_val(ins, info, "output_gain");
-            if let Some(next) = knob(ui, ("eq7", tid.0, slot, "out"), "OUTPUT", p, v, t.accent, 30.0) {
-                set_param(app, tid, slot, false, "output_gain", next);
+            let v = param_val(params, info, "output_gain");
+            if let Some(next) = knob(ui, ("eq7", salt, "out"), "OUTPUT", p, v, t.accent, 30.0) {
+                push_change(params, changes, "output_gain", next);
             }
         }
     });
 
     ui.add_space(4.0);
-    // 5 colored parametric/shelf strips
     ui.horizontal(|ui| {
         for &(lbl, f_id, g_id, q_opt, col) in &bands[1..=5] {
             ui.group(|ui| {
@@ -514,21 +521,21 @@ fn eq7_editor(
                     if let Some(q_id) = q_opt
                         && let Some(qp) = find_param(info, q_id)
                     {
-                        let v = param_val(ins, info, q_id);
-                        if let Some(next) = knob(ui, ("eq7", tid.0, slot, q_id), "Q", qp, v, col, 28.0) {
-                            set_param(app, tid, slot, false, q_id, next);
+                        let v = param_val(params, info, q_id);
+                        if let Some(next) = knob(ui, ("eq7", salt, q_id), "Q", qp, v, col, 28.0) {
+                            push_change(params, changes, q_id, next);
                         }
                     }
                     if let Some(fp) = find_param(info, f_id) {
-                        let v = param_val(ins, info, f_id);
-                        if let Some(next) = knob(ui, ("eq7", tid.0, slot, f_id), "FREQ", fp, v, col, 28.0) {
-                            set_param(app, tid, slot, false, f_id, next);
+                        let v = param_val(params, info, f_id);
+                        if let Some(next) = knob(ui, ("eq7", salt, f_id), "FREQ", fp, v, col, 28.0) {
+                            push_change(params, changes, f_id, next);
                         }
                     }
                     if let Some(gp) = find_param(info, g_id) {
-                        let v = param_val(ins, info, g_id);
-                        if let Some(next) = knob(ui, ("eq7", tid.0, slot, g_id), "GAIN", gp, v, col, 32.0) {
-                            set_param(app, tid, slot, false, g_id, next);
+                        let v = param_val(params, info, g_id);
+                        if let Some(next) = knob(ui, ("eq7", salt, g_id), "GAIN", gp, v, col, 32.0) {
+                            push_change(params, changes, g_id, next);
                         }
                     }
                 });
@@ -537,23 +544,16 @@ fn eq7_editor(
     });
 }
 
-fn spectral_editor(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    tid: soundcraft_model::TrackId,
-    slot: usize,
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
-) {
+fn spectral_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params: &mut BTreeMap<String, f32>, changes: &mut Vec<(String, f32)>) {
     let max_db = 48.0;
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(340.0), 170.0), Sense::click_and_drag());
     draw_eq_grid(ui, r, max_db);
 
-    let freq = param_val(ins, info, "freq");
-    let q = param_val(ins, info, "q");
-    let gain = param_val(ins, info, "gain");
-    let harmonics = (param_val(ins, info, "harmonics").round() as usize).clamp(1, 5);
-    let solo = param_val(ins, info, "solo_band") >= 0.5;
+    let freq = param_val(params, info, "freq");
+    let q = param_val(params, info, "q");
+    let gain = param_val(params, info, "gain");
+    let harmonics = (param_val(params, info, "harmonics").round() as usize).clamp(1, 5);
+    let solo = param_val(params, info, "solo_band") >= 0.5;
 
     let col = if solo { Color32::from_rgb(245, 200, 75) } else { Color32::from_rgb(100, 210, 200) };
     let nx = eq_freq_to_x(r, freq);
@@ -574,22 +574,23 @@ fn spectral_editor(
     {
         let nf = eq_x_to_freq(r, pos.x).clamp(20.0, 20_000.0);
         let ng = eq_y_to_db(r, pos.y, max_db).clamp(-48.0, 12.0);
-        set_params(app, tid, slot, json!({"freq": nf, "gain": ng}));
+        push_change(params, changes, "freq", nf);
+        push_change(params, changes, "gain", ng);
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let mut s = solo;
         if ui.selectable_label(s, "Solo Frequency").clicked() {
             s = !s;
-            set_param(app, tid, slot, false, "solo_band", if s { 1.0 } else { 0.0 });
+            push_change(params, changes, "solo_band", if s { 1.0 } else { 0.0 });
         }
     });
     ui.horizontal(|ui| {
         for (pid, lbl) in [("freq", "FREQUENCY"), ("q", "PRECISION (Q)"), ("gain", "ATTENUATION"), ("harmonics", "HARMONICS")] {
             if let Some(p) = find_param(info, pid) {
-                let v = param_val(ins, info, pid);
-                if let Some(next) = knob(ui, ("spec", tid.0, slot, pid), lbl, p, v, col, 36.0) {
-                    set_param(app, tid, slot, false, pid, next);
+                let v = param_val(params, info, pid);
+                if let Some(next) = knob(ui, ("spec", salt, pid), lbl, p, v, col, 36.0) {
+                    push_change(params, changes, pid, next);
                 }
             }
         }
@@ -597,18 +598,18 @@ fn spectral_editor(
 }
 
 fn lkfs_editor(
-    app: &mut SoundApp,
     ui: &mut Ui,
-    tid: soundcraft_model::TrackId,
-    slot: usize,
+    salt: u64,
     info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
+    params: &mut BTreeMap<String, f32>,
+    playing: bool,
+    changes: &mut Vec<(String, f32)>,
 ) {
-    if app.is_playing() {
+    if playing {
         ui.ctx().request_repaint();
     }
     let [m, s_lufs, i_lufs, tp, max_m] = soundcraft_dsp::live_lkfs();
-    let target_idx = param_val(ins, info, "target").round() as usize;
+    let target_idx = param_val(params, info, "target").round() as usize;
     let target_val = [-24.0f32, -23.0, -16.0, -14.0, -12.0].get(target_idx).copied().unwrap_or(-24.0);
     let fmt = |v: f32| if v <= -120.0 { "-inf".to_string() } else { format!("{v:>6.1}") };
 
@@ -617,18 +618,18 @@ fn lkfs_editor(
             let mut idx = target_idx;
             let sel = tp_param.choices.get(idx).copied().unwrap_or("-24 LKFS");
             ui.label("Target");
-            craft_ui::ComboBox::from_id_salt(("lkfs_tgt", tid.0, slot)).selected_text(sel).show_ui(ui, |ui| {
+            craft_ui::ComboBox::from_id_salt(("lkfs_tgt", salt)).selected_text(sel).show_ui(ui, |ui| {
                 for (i, c) in tp_param.choices.iter().enumerate() {
                     ui.selectable_value(&mut idx, i, *c);
                 }
             });
             if idx != target_idx {
-                set_param(app, tid, slot, false, "target", idx as f32);
+                push_change(params, changes, "target", idx as f32);
             }
         }
         if ui.button("Reset").clicked() {
-            set_param(app, tid, slot, false, "reset", 1.0);
-            set_param(app, tid, slot, false, "reset", 0.0);
+            push_change(params, changes, "reset", 1.0);
+            push_change(params, changes, "reset", 0.0);
         }
     });
     ui.add_space(6.0);
@@ -640,7 +641,7 @@ fn lkfs_editor(
     } else {
         Color32::from_rgb(120, 190, 245)
     };
-    egui::Grid::new(("lkfs_grid", tid.0, slot)).num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
+    egui::Grid::new(("lkfs_grid", salt)).num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
         ui.label("Momentary (400 ms)");
         ui.label(egui::RichText::new(format!("{} LKFS", fmt(m))).font(mono(16.0)).color(Color32::WHITE));
         ui.end_row();
@@ -750,7 +751,7 @@ fn preset_menu(
     ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
 }
 
-fn dynamics_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
+fn dynamics_curve(ui: &mut Ui, id: &str, params: &BTreeMap<String, f32>) {
     let t = Tokens::current();
     let (r, _) = ui.allocate_exact_size(vec2(260.0, 110.0), Sense::hover());
     ui.painter().rect_filled(r, 4.0, Color32::from_rgb(14, 18, 22));
@@ -770,7 +771,7 @@ fn dynamics_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
         ui.painter().line_segment([h0, h1], Stroke::new(1.0, Color32::from_gray(28)));
     }
     ui.painter().line_segment([to_xy(-60.0, -60.0), to_xy(0.0, 0.0)], Stroke::new(1.0, Color32::from_gray(48)));
-    let get = |k: &str, def: f32| ins.params.get(k).copied().unwrap_or(def);
+    let get = |k: &str, def: f32| params.get(k).copied().unwrap_or(def);
     let thresh = get("threshold", if id == "maximizer" || id == "true_peak_limiter" { get("ceiling", -1.0) } else { -20.0 });
     let ratio = if id == "maximizer" || id == "true_peak_limiter" { 100.0 } else { get("ratio", 4.0).max(1.0) };
     let knee = get("knee", 6.0).max(0.0);
@@ -813,4 +814,64 @@ fn dynamics_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
     ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.accent)));
     let tx = to_xy(thresh, -60.0).x;
     ui.painter().line_segment([pos2(tx, inner.min.y), pos2(tx, inner.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 190, 90, 120)));
+}
+
+/// Noise profile graph + "Learn Noise Profile" button for `spectral_denoise`.
+pub(crate) fn denoise_learn_bar(app: &mut SoundApp, ui: &mut Ui) {
+    let profile = soundcraft_dsp::noise_profile_snapshot();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 82.0), Sense::hover());
+    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(12, 16, 20));
+    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, Color32::from_rgb(55, 65, 75)), egui::StrokeKind::Inside);
+    if profile.is_empty() {
+        ui.painter().text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            "Select noise on timeline and click Learn",
+            regular(11.0),
+            Color32::from_gray(160),
+        );
+    } else {
+        let bins = profile.len().max(2);
+        let pts: Vec<egui::Pos2> = (0..128)
+            .map(|i| {
+                let frac = i as f32 / 127.0;
+                let k = ((20.0 * 1000.0f32.powf(frac) / 24_000.0) * (bins - 1) as f32).round() as usize;
+                let mag = profile.get(k.min(bins - 1)).copied().unwrap_or(0.0);
+                let db = (20.0 * (mag / 512.0).max(1e-6).log10()).clamp(-96.0, 0.0);
+                let x = r.min.x + frac * r.width();
+                let y = r.max.y - ((db + 96.0) / 96.0) * r.height();
+                pos2(x, y)
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, Color32::from_rgb(100, 210, 200))));
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("Learn Noise Profile").clicked() {
+            let s = app.engine.session();
+            let sel = s.edit.selection;
+            if sel.len() < 1024 {
+                app.ui.status = "Select a noise excerpt on the timeline first".into();
+            } else {
+                // Cap at 30 seconds for fast analysis.
+                let max_samples = s.sample_rate.samples(30.0).max(1024);
+                let end = sel.start.saturating_add(sel.len().min(max_samples));
+                let rendered = soundcraft_mix::render_range(s, soundcraft_time::Range::new(sel.start, end), 512);
+                let frames = rendered.first().map_or(0, Vec::len);
+                let n_ch = rendered.len().max(1) as f32;
+                let mut mono = vec![0.0f32; frames];
+                for ch in &rendered {
+                    for (dst, &v) in mono.iter_mut().zip(ch.iter()) {
+                        *dst += v / n_ch;
+                    }
+                }
+                let n = soundcraft_dsp::learn_noise_profile(&mono);
+                app.ui.status =
+                    if n > 0 { format!("Learned noise profile ({n} FFT frames)") } else { "Selection too short to learn noise profile".into() };
+            }
+        }
+        let status = if profile.is_empty() { "No profile" } else { "Profile ready" };
+        ui.label(egui::RichText::new(status).font(mono(10.0)).color(Color32::from_gray(175)));
+    });
+    ui.add_space(4.0);
 }

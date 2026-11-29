@@ -3,7 +3,9 @@
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, toggle};
 use crate::util::{DelayLine, Smoother, flush, frames_in, ms_to_samples, sane_channels, sane_sr};
-use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
+use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 // ─── De-Click ─────────────────────────────────────────────────────────────────────────────────
 
@@ -443,6 +445,394 @@ impl Plugin for HallReverb {
                     c[i] = flush(c[i] * (1.0 - mix) + mid * mix);
                 }
             }
+        }
+    }
+}
+
+// ─── Mouth De-Click ───────────────────────────────────────────────────────────────────────────
+
+static MOUTH_DECLICK_PARAMS: [ParamInfo; 3] = [
+    lin("sensitivity", "Sensitivity", 0.0, 100.0, 60.0, Unit::Percent),
+    log("freq", "Frequency Focus", 1000.0, 8000.0, 2500.0, Unit::Hz),
+    lin("strength", "Strength", 0.0, 100.0, 85.0, Unit::Percent),
+];
+
+pub static MOUTH_DECLICK_INFO: PluginInfo = PluginInfo {
+    id: "mouth_declick",
+    name: "Mouth De-Click",
+    short_name: "MClk",
+    category: Category::Dynamics,
+    params: &MOUTH_DECLICK_PARAMS,
+    is_instrument: false,
+    audiosuite: true,
+};
+
+pub struct MouthDeClick {
+    p: Params,
+    sr: f32,
+    sc_hpf: Vec<Biquad>,
+    hist: Vec<[f32; 4]>,
+    env: Vec<f32>,
+    hold: Vec<usize>,
+    anchor: Vec<f32>,
+    repair_db: f32,
+}
+
+impl MouthDeClick {
+    pub fn new() -> Self {
+        Self {
+            p: Params::new(&MOUTH_DECLICK_PARAMS),
+            sr: 48_000.0,
+            sc_hpf: Vec::new(),
+            hist: Vec::new(),
+            env: Vec::new(),
+            hold: Vec::new(),
+            anchor: Vec::new(),
+            repair_db: 0.0,
+        }
+    }
+}
+
+impl Default for MouthDeClick {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plugin for MouthDeClick {
+    fn info(&self) -> &'static PluginInfo {
+        &MOUTH_DECLICK_INFO
+    }
+
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
+        self.sr = sane_sr(sample_rate);
+        let ch = sane_channels(channels);
+        self.sc_hpf = vec![Biquad::default(); ch];
+        self.hist = vec![[0.0; 4]; ch];
+        self.env = vec![1e-4; ch];
+        self.hold = vec![0; ch];
+        self.anchor = vec![0.0; ch];
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        for b in &mut self.sc_hpf {
+            b.reset();
+        }
+        for h in &mut self.hist {
+            *h = [0.0; 4];
+        }
+        self.env.fill(1e-4);
+        self.hold.fill(0);
+        self.anchor.fill(0.0);
+        self.repair_db = 0.0;
+    }
+
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.p.set(id, value).is_some()
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        self.p.get(id)
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.repair_db
+    }
+
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let chs = io.len().min(self.hist.len());
+        let n = frames_in(io, frames, chs);
+        if n == 0 || chs == 0 {
+            return;
+        }
+        let sens = self.p.v(0) / 100.0;
+        let focus = self.p.v(1);
+        let wet = self.p.v(2) / 100.0;
+        let hp_c = Coeffs::design(FilterType::HighPass, focus, 0.9, 0.0, self.sr);
+        let thr_ratio = 6.5 - sens * 4.5;
+        let env_c = (-1.0 / ms_to_samples(18.0, self.sr).max(1.0)).exp();
+        let mut repaired = 0usize;
+
+        for c in 0..chs {
+            self.sc_hpf[c].coeffs = hp_c;
+            let h = &mut self.hist[c];
+            for sample in io[c].iter_mut().take(n) {
+                let x = *sample;
+                let sc = self.sc_hpf[c].process_sample(x);
+                self.env[c] = env_c * self.env[c] + (1.0 - env_c) * (sc.abs() + 1e-5);
+                if self.hold[c] > 0 {
+                    let interp = 0.5 * (self.anchor[c] + x);
+                    *sample = flush(x * (1.0 - wet) + interp * wet);
+                    self.hold[c] -= 1;
+                    repaired += 1;
+                } else if sc.abs() > self.env[c] * thr_ratio && sc.abs() > 0.0025 {
+                    self.anchor[c] = h[3];
+                    self.hold[c] = 8;
+                    let interp = 0.5 * (h[3] + h[2]);
+                    *sample = flush(x * (1.0 - wet) + interp * wet);
+                    repaired += 1;
+                }
+                h[0] = h[1];
+                h[1] = h[2];
+                h[2] = h[3];
+                h[3] = x;
+            }
+        }
+        self.repair_db = if repaired > 0 { 10.0 } else { self.repair_db * 0.85 };
+    }
+}
+
+// ─── Spectral De-Noise (Learn Noise Profile + STFT Overlap-Add) ───────────────────────────────
+
+const DENOISE_FFT: usize = 1024;
+const DENOISE_HOP: usize = 256;
+const DENOISE_BINS: usize = DENOISE_FFT / 2 + 1;
+
+static NOISE_PROFILE: OnceLock<Mutex<Vec<f32>>> = OnceLock::new();
+
+fn profile_lock() -> &'static Mutex<Vec<f32>> {
+    NOISE_PROFILE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Analyze a mono audio excerpt (e.g. 2–30s of background noise) and store its average FFT
+/// magnitude profile for [`SpectralDeNoise`]. Returns `(frames_analyzed, peak_db)`.
+pub fn learn_noise_profile(samples: &[f32]) -> usize {
+    if samples.len() < DENOISE_FFT {
+        return 0;
+    }
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(DENOISE_FFT);
+    let win: Vec<f32> = (0..DENOISE_FFT).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / DENOISE_FFT as f32).cos()).collect();
+    let mut acc = vec![0.0f64; DENOISE_BINS];
+    let mut buf = vec![Complex::new(0.0f32, 0.0); DENOISE_FFT];
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos + DENOISE_FFT <= samples.len() {
+        for i in 0..DENOISE_FFT {
+            let x = samples[pos + i];
+            buf[i] = Complex::new(if x.is_finite() { x * win[i] } else { 0.0 }, 0.0);
+        }
+        fft.process(&mut buf);
+        for (k, c) in buf.iter().take(DENOISE_BINS).enumerate() {
+            acc[k] += f64::from(c.norm());
+        }
+        count += 1;
+        pos += DENOISE_HOP;
+    }
+    if count > 0 {
+        let profile: Vec<f32> = acc.into_iter().map(|sum| (sum / count as f64) as f32).collect();
+        *profile_lock().lock().unwrap_or_else(PoisonError::into_inner) = profile;
+    }
+    count
+}
+
+/// Current learned noise profile bin magnitudes (empty if none learned yet).
+pub fn noise_profile_snapshot() -> Vec<f32> {
+    profile_lock().lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+static DENOISE_PARAMS: [ParamInfo; 4] = [
+    lin("threshold", "Threshold", -12.0, 24.0, 3.0, Unit::Db),
+    lin("reduction", "Reduction", 0.0, 36.0, 16.0, Unit::Db),
+    lin("smoothing", "Smoothing", 0.0, 100.0, 45.0, Unit::Percent),
+    toggle("diff_only", "Output Noise Only", false),
+];
+
+pub static DENOISE_INFO: PluginInfo = PluginInfo {
+    id: "spectral_denoise",
+    name: "Spectral De-Noise",
+    short_name: "DeNs",
+    category: Category::Dynamics,
+    params: &DENOISE_PARAMS,
+    is_instrument: false,
+    audiosuite: true,
+};
+
+struct DenoiseChannel {
+    in_ring: Vec<f32>,
+    out_ring: Vec<f32>,
+    in_pos: usize,
+    out_pos: usize,
+    hop_fill: usize,
+    prev_gains: Vec<f32>,
+}
+
+impl DenoiseChannel {
+    fn new() -> Self {
+        Self {
+            in_ring: vec![0.0; DENOISE_FFT],
+            out_ring: vec![0.0; DENOISE_FFT * 2],
+            in_pos: 0,
+            out_pos: 0,
+            hop_fill: 0,
+            prev_gains: vec![1.0; DENOISE_BINS],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_ring.fill(0.0);
+        self.out_ring.fill(0.0);
+        self.in_pos = 0;
+        self.out_pos = 0;
+        self.hop_fill = 0;
+        self.prev_gains.fill(1.0);
+    }
+}
+
+pub struct SpectralDeNoise {
+    p: Params,
+    sr: f32,
+    fwd: Arc<dyn Fft<f32>>,
+    inv: Arc<dyn Fft<f32>>,
+    win: Vec<f32>,
+    scratch: Vec<Complex<f32>>,
+    gains: Vec<f32>,
+    chans: Vec<DenoiseChannel>,
+    profile_cache: Vec<f32>,
+    gr_db: f32,
+}
+
+impl SpectralDeNoise {
+    pub fn new() -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fwd = planner.plan_fft_forward(DENOISE_FFT);
+        let inv = planner.plan_fft_inverse(DENOISE_FFT);
+        let win: Vec<f32> = (0..DENOISE_FFT).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / DENOISE_FFT as f32).cos()).collect();
+        Self {
+            p: Params::new(&DENOISE_PARAMS),
+            sr: 48_000.0,
+            fwd,
+            inv,
+            win,
+            scratch: vec![Complex::new(0.0, 0.0); DENOISE_FFT],
+            gains: vec![1.0; DENOISE_BINS],
+            chans: Vec::new(),
+            profile_cache: Vec::new(),
+            gr_db: 0.0,
+        }
+    }
+}
+
+impl Default for SpectralDeNoise {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plugin for SpectralDeNoise {
+    fn info(&self) -> &'static PluginInfo {
+        &DENOISE_INFO
+    }
+
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
+        self.sr = sane_sr(sample_rate);
+        let ch = sane_channels(channels);
+        self.chans = (0..ch).map(|_| DenoiseChannel::new()).collect();
+        self.profile_cache = noise_profile_snapshot();
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        for c in &mut self.chans {
+            c.reset();
+        }
+        self.profile_cache = noise_profile_snapshot();
+        self.gr_db = 0.0;
+    }
+
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.p.set(id, value).is_some()
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        self.p.get(id)
+    }
+
+    fn latency(&self) -> usize {
+        DENOISE_FFT
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.gr_db
+    }
+
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let chs = io.len().min(self.chans.len());
+        let n = frames_in(io, frames, chs);
+        if n == 0 || chs == 0 {
+            return;
+        }
+        if let Ok(guard) = profile_lock().try_lock()
+            && guard.len() == DENOISE_BINS
+        {
+            self.profile_cache.clone_from(&guard);
+        }
+        let thr_mul = db_to_gain(self.p.v(0));
+        let floor_g = db_to_gain(-self.p.v(1));
+        let smooth = (self.p.v(2) / 100.0).clamp(0.0, 0.95);
+        let diff_only = self.p.v(3) >= 0.5;
+        let has_prof = self.profile_cache.len() == DENOISE_BINS;
+        let norm_scale = 2.0 / (3.0 * DENOISE_FFT as f32);
+        let out_mask = self.chans[0].out_ring.len() - 1;
+        let mut avg_atten = 0.0f32;
+        let mut hops = 0usize;
+
+        for c in 0..chs {
+            let ch = &mut self.chans[c];
+            let buf = &mut io[c];
+            for sample in buf.iter_mut().take(n) {
+                let x = *sample;
+                ch.in_ring[ch.in_pos] = x;
+                ch.in_pos = (ch.in_pos + 1) & (DENOISE_FFT - 1);
+                ch.hop_fill += 1;
+
+                let y = ch.out_ring[ch.out_pos];
+                ch.out_ring[ch.out_pos] = 0.0;
+                ch.out_pos = (ch.out_pos + 1) & out_mask;
+                *sample = flush(y);
+
+                if ch.hop_fill >= DENOISE_HOP {
+                    ch.hop_fill = 0;
+                    for i in 0..DENOISE_FFT {
+                        let idx = (ch.in_pos + i) & (DENOISE_FFT - 1);
+                        self.scratch[i] = Complex::new(ch.in_ring[idx] * self.win[i], 0.0);
+                    }
+                    self.fwd.process(&mut self.scratch);
+
+                    if has_prof {
+                        for k in 0..DENOISE_BINS {
+                            let mag = self.scratch[k].norm().max(1e-9);
+                            let noise = self.profile_cache[k] * thr_mul;
+                            let ratio = (noise / mag).min(1.0);
+                            let raw_g = (1.0 - ratio * ratio).max(floor_g);
+                            let g = ch.prev_gains[k] * (smooth * 0.7) + raw_g * (1.0 - smooth * 0.7);
+                            ch.prev_gains[k] = g;
+                            self.gains[k] = if diff_only { 1.0 - g } else { g };
+                        }
+                        // Frequency-bin smoothing to reduce musical noise.
+                        for k in 1..DENOISE_BINS - 1 {
+                            let sg = 0.2 * self.gains[k - 1] + 0.6 * self.gains[k] + 0.2 * self.gains[k + 1];
+                            let g = self.gains[k] * (1.0 - smooth * 0.5) + sg * (smooth * 0.5);
+                            self.scratch[k] *= g;
+                            self.scratch[DENOISE_FFT - k] *= g;
+                        }
+                        self.scratch[0] *= self.gains[0];
+                        self.scratch[DENOISE_BINS - 1] *= self.gains[DENOISE_BINS - 1];
+                        avg_atten += 1.0 - self.gains[DENOISE_BINS / 8];
+                        hops += 1;
+                    }
+
+                    self.inv.process(&mut self.scratch);
+                    for i in 0..DENOISE_FFT {
+                        let oidx = (ch.out_pos + i) & out_mask;
+                        ch.out_ring[oidx] += self.scratch[i].re * self.win[i] * norm_scale;
+                    }
+                }
+            }
+        }
+        if hops > 0 {
+            self.gr_db = ((avg_atten / hops as f32) * self.p.v(1)).clamp(0.0, 36.0);
         }
     }
 }
