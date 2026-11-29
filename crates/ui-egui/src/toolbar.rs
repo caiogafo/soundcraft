@@ -1003,7 +1003,7 @@ fn ai_assistant_button(app: &mut SoundApp, ui: &mut Ui) {
     if resp.clicked() {
         app.extra.show_ai_assistant = !app.extra.show_ai_assistant;
     }
-    resp.on_hover_text("AI Assistant (gemini-4-argon)");
+    resp.on_hover_text("AI Assistant");
 }
 
 #[cfg(test)]

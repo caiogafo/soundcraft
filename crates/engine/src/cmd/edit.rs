@@ -20,19 +20,39 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "edit.copy", "Copy", ["Edit"], Some("Cmd+C"), "{tracks?, start?, end?}", has_range, |e, p| cut_copy(e, p, false, "edit.copy")),
         cmd!("edit.paste", "Paste", ["Edit"], Some("Cmd+V"), "{tracks?, at?}", has_clipboard, paste),
         cmd!("edit.clear", "Clear", ["Edit"], Some("Cmd+B"), "{tracks?, start?, end?}", has_range, clear),
-        cmd!("edit.cut_clip_gain", "Clip Gain", ["Edit", "Cut Special"], None, "{} — context shortcut: Control+Shift+X when an audio clip-gain view is active", has_range, |e, p| {
-            super::edit_more::copy_clip_gain(e, p)?;
-            reset_clip_gain(e, p, "edit.cut_clip_gain")
-        }),
-        cmd!("edit.clear_clip_gain", "Clip Gain", ["Edit", "Clear Special"], None, "{} — context shortcut: Control+Shift+B when an audio clip-gain view is active", has_range, |e, p| reset_clip_gain(
-            e,
-            p,
-            "edit.clear_clip_gain"
+        cmd!(
+            "edit.cut_clip_gain",
+            "Clip Gain",
+            ["Edit", "Cut Special"],
+            None,
+            "{} — context shortcut: Control+Shift+X when an audio clip-gain view is active",
+            has_range,
+            |e, p| {
+                super::edit_more::copy_clip_gain(e, p)?;
+                reset_clip_gain(e, p, "edit.cut_clip_gain")
+            }
+        ),
+        cmd!(
+            "edit.clear_clip_gain",
+            "Clip Gain",
+            ["Edit", "Clear Special"],
+            None,
+            "{} — context shortcut: Control+Shift+B when an audio clip-gain view is active",
+            has_range,
+            |e, p| reset_clip_gain(e, p, "edit.clear_clip_gain")
+        ),
+        cmd!(
+            "edit.cut_all_automation",
+            "All Automation",
+            ["Edit", "Cut Special"],
+            Some("Alt+Shift+X"),
+            "{tracks?, start?, end?}",
+            has_range,
+            |e, p| { super::edit_more::cut_all_automation(e, p) }
+        ),
+        cmd!("edit.clear_all_automation", "All Automation", ["Edit", "Clear Special"], Some("Cmd+Ctrl+B"), "{}", has_range, |e, p| clear_automation(
+            e, p, None
         )),
-        cmd!("edit.cut_all_automation", "All Automation", ["Edit", "Cut Special"], Some("Alt+Shift+X"), "{tracks?, start?, end?}", has_range, |e, p| {
-            super::edit_more::cut_all_automation(e, p)
-        }),
-        cmd!("edit.clear_all_automation", "All Automation", ["Edit", "Clear Special"], Some("Cmd+Ctrl+B"), "{}", has_range, |e, p| clear_automation(e, p, None)),
         cmd!("edit.clear_pan_automation", "Pan Automation", ["Edit", "Clear Special"], None, "{}", has_range, |e, p| clear_automation(
             e,
             p,
@@ -52,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_clipboard,
             repeat_to_fill
         ),
-        cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
+        cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{all_tracks?: bool}", always, select_all),
         cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
@@ -104,9 +124,33 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.trim_end_to_insertion", "End to Insertion", ["Edit", "Trim"], Some("Alt+Shift+8"), "{tracks?, at?}", has_selection, |e, p| {
             trim_edge(e, p, false)
         }),
-        cmd!("edit.trim_to_file_start", "To File Start", ["Edit", "Trim"], Some("Cmd+Ctrl+R"), "{clips?} — trims the selected clips back to their source-file start", has_selection, |e, p| trim_to_file_side(e, p, true)),
-        cmd!("edit.trim_to_file_end", "To File End", ["Edit", "Trim"], Some("Cmd+Ctrl+Y"), "{clips?} — trims the selected clips forward to their source-file end", has_selection, |e, p| trim_to_file_side(e, p, false)),
-        cmd!("edit.trim_to_file_boundaries", "To File Boundaries", ["Edit", "Trim"], Some("Cmd+Ctrl+T"), "{clips?} — trims to both source-file boundaries", has_selection, trim_to_file),
+        cmd!(
+            "edit.trim_to_file_start",
+            "To File Start",
+            ["Edit", "Trim"],
+            Some("Cmd+Ctrl+R"),
+            "{clips?} — trims the selected clips back to their source-file start",
+            has_selection,
+            |e, p| trim_to_file_side(e, p, true)
+        ),
+        cmd!(
+            "edit.trim_to_file_end",
+            "To File End",
+            ["Edit", "Trim"],
+            Some("Cmd+Ctrl+Y"),
+            "{clips?} — trims the selected clips forward to their source-file end",
+            has_selection,
+            |e, p| trim_to_file_side(e, p, false)
+        ),
+        cmd!(
+            "edit.trim_to_file_boundaries",
+            "To File Boundaries",
+            ["Edit", "Trim"],
+            Some("Cmd+Ctrl+T"),
+            "{clips?} — trims to both source-file boundaries",
+            has_selection,
+            trim_to_file
+        ),
         cmd!("edit.trim_to_fill_selection", "To Fill Selection", ["Edit", "Trim"], None, "{}", has_range, trim_to_fill),
         cmd!("edit.mute_clips", "Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, mute_clips),
         cmd!(
@@ -457,11 +501,29 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"repeats": n}))
 }
 
-fn select_all(e: &mut Engine, _: &Value) -> Result<Value> {
+fn select_all(e: &mut Engine, p: &Value) -> Result<Value> {
+    let all_tracks = bool_or(p, "all_tracks", false);
     let s = e.session_mut();
-    s.edit.selected_tracks = s.tracks.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
-    let end = s.content_end();
+    let visible_selected: Vec<TrackId> = s.edit.selected_tracks.iter().copied().filter(|id| s.track(*id).is_some_and(|t| !t.hidden)).collect();
+    if all_tracks || visible_selected.is_empty() {
+        s.edit.selected_tracks = s.tracks.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
+    } else {
+        s.edit.selected_tracks = visible_selected;
+    }
+    let end = s
+        .edit
+        .selected_tracks
+        .iter()
+        .filter_map(|id| s.track(*id))
+        .filter_map(|tr| tr.playlists.get(tr.active_playlist))
+        .flat_map(|pl| pl.clips.iter())
+        .map(|c| c.end())
+        .max()
+        .unwrap_or(0);
     s.edit.selection = soundcraft_time::Range::new(0, end);
+    if s.edit.link_timeline_edit {
+        s.edit.timeline_selection = s.edit.selection;
+    }
     Ok(json!({"tracks": s.edit.selected_tracks.len(), "end": end}))
 }
 
@@ -1324,5 +1386,27 @@ mod tests {
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
         assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(7_000, 9_000));
         assert_eq!(json!(tracks(&e)), json!([ids[1]]));
+    }
+
+    #[test]
+    fn select_all_limits_range_to_selected_tracks_when_present() {
+        let mut e = Engine::default();
+        let ids = e.execute("track.new", &json!({"count": 2})).unwrap()["tracks"].clone();
+        let t0 = TrackId(ids[0].as_u64().unwrap());
+        let t1 = TrackId(ids[1].as_u64().unwrap());
+        {
+            let s = e.session_mut();
+            let src = s.sources.first().map(|src| src.id).unwrap_or(soundcraft_model::SourceId(1));
+            s.track_mut(t0).unwrap().playlists[0].clips.push(soundcraft_model::Clip::audio(ClipId(1), "a", src, 0, 0, 12_000));
+            s.track_mut(t1).unwrap().playlists[0].clips.push(soundcraft_model::Clip::audio(ClipId(2), "b", src, 0, 0, 80_000));
+        }
+        e.execute("edit.select", &json!({"tracks": [t0.0], "start": 0, "end": 0})).unwrap();
+        e.execute("edit.select_all", &json!({})).unwrap();
+        assert_eq!(e.session().edit.selected_tracks, vec![t0]);
+        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(0, 12_000));
+
+        e.execute("edit.select_all", &json!({"all_tracks": true})).unwrap();
+        assert_eq!(e.session().edit.selected_tracks, vec![t0, t1]);
+        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(0, 80_000));
     }
 }

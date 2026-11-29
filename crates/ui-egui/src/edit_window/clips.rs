@@ -263,13 +263,12 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                painter.text(
-                    body_r.center(),
-                    Align2::CENTER_CENTER,
-                    crate::localization::text("media offline"),
-                    regular(10.0),
-                    Color32::from_rgb(220, 120, 120),
-                );
+                let notice = if body_r.width() >= 190.0 {
+                    crate::localization::text("Unloaded (RAM) — double-click to load")
+                } else {
+                    crate::localization::text("Unloaded (RAM)")
+                };
+                painter.text(body_r.center(), Align2::CENTER_CENTER, notice, regular(10.0), Color32::from_rgb(190, 195, 205));
             }
         }
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane

@@ -36,6 +36,9 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
+    if path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("ptx")) {
+        return super::ptx::open_ptx(e, path);
+    }
     open_session_linked(e, path, path)
 }
 
@@ -302,7 +305,7 @@ pub(crate) fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32) -> std:
     decode_file_with_budget(files, p, rate, budget)
 }
 
-fn decode_file_with_budget(files: &mut DecodedFiles, p: &Path, rate: u32, budget: usize) -> std::result::Result<Arc<SourceAudio>, String> {
+pub(super) fn decode_file_with_budget(files: &mut DecodedFiles, p: &Path, rate: u32, budget: usize) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     let key = file_key(p);
     if let Some(cached) = files.get(&key) {

@@ -312,6 +312,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "movie missing from session" => "vídeo ausente da sessão",
         "Video Track Offline" => "Faixa de vídeo indisponível",
         "media offline" => "mídia indisponível",
+        "Unloaded (RAM)" => "Fora da RAM",
+        "Unloaded (RAM) — double-click to load" => "Fora da RAM — duplo clique para carregar",
         "No Video track — File › Import › Video…" => "Nenhuma faixa de vídeo — Arquivo › Importar › Vídeo…",
         "<ALL>" => "<TODAS>",
         " (alternate playlist)" => " (playlist alternativa)",

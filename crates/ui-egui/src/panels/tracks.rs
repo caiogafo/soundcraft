@@ -131,7 +131,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
         let all = ui.interact(r, ui.scope_id().with("group_all"), Sense::click());
         all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("<ALL>")));
         if all.double_clicked() {
-            let _ = app.run("edit.select_all", json!({}));
+            let _ = app.run("edit.select_all", json!({"all_tracks": true}));
         }
         all.context_menu(|ui| {
             if ui.button(crate::localization::text("New Group…")).clicked() {

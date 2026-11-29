@@ -115,14 +115,21 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         if let Some(numpad_key) = physical_key.filter(|k| is_numpad_key(*k)) {
-            if !repeat || matches!(numpad_key, Key::Numpad1 | Key::Numpad2 | Key::NumpadAdd | Key::NumpadSubtract) {
-                let _ = numpad_shortcut(app, numpad_key, mods, mac);
+            if repeat {
+                if matches!(numpad_key, Key::Numpad1 | Key::Numpad2 | Key::NumpadAdd | Key::NumpadSubtract) {
+                    let _ = numpad_shortcut(app, numpad_key, mods, mac);
+                }
+                continue;
             }
-            continue;
+            if numpad_shortcut(app, numpad_key, mods, mac) {
+                continue;
+            }
         }
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);
+            } else {
+                let _ = repeating_fixed(app, key, mods, mac);
             }
             continue;
         }
@@ -150,6 +157,79 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
 /// these chords must keep the two paths in agreement.
 fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).map(|id| (id, json!({})))).filter(|(id, _)| REPEATING.contains(id))
+}
+
+/// Context-dependent shortcuts that should repeat continuously while the key is held.
+fn repeating_fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
+    if matches!(key, Key::ArrowUp | Key::ArrowDown) && memory_locations_key(app, key, m, mac) {
+        return true;
+    }
+    if arrow_vertical_key(app, key, m, mac, true) {
+        return true;
+    }
+    if matches!(key, Key::Plus | Key::Equals | Key::Minus) && !m.command && !m.alt && app.ui.window == MainWindow::Edit {
+        let dir = if key == Key::Minus { -1 } else { 1 };
+        let _ = app.run("edit.nudge", json!({"direction": dir}));
+        return true;
+    }
+    false
+}
+
+/// Vertical arrow shortcuts shared between initial key press and OS key repeat.
+fn arrow_vertical_key(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool, repeat: bool) -> bool {
+    if !matches!(key, Key::ArrowUp | Key::ArrowDown) {
+        return false;
+    }
+    let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
+    // The MIDI editor owns the complete Pro Tools MIDI Note Editing arrow family while the
+    // pointer is over its piano roll. Without this guard, Ctrl/Alt/Cmd arrows are consumed by
+    // track height, MIDI Record Enable, auditioning, or Clip Gain before note_keys sees them.
+    if piano_roll_has_pointer(app) {
+        return true;
+    }
+    // Pro Tools' MIDI Record Enable navigation takes priority when a MIDI/Instrument
+    // track is armed; otherwise the same chord changes track height.
+    if (m.ctrl || mods_match(Modifiers::COMMAND, m, mac)) && !m.alt && !m.shift && midi_record_enabled(app) {
+        move_midi_record_enable(app, key == Key::ArrowDown);
+        return true;
+    }
+    // Pro Tools' Control+Up/Down track height, on Ctrl off macOS too (its Start key isn't available there).
+    if m.ctrl && (m.alt || !m.shift) {
+        let s = app.engine.session();
+        let tracks = crate::edit_window::height_targets(s, m, &s.edit.selected_tracks);
+        let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
+        let _ = app.run(id, if tracks.is_empty() { json!({}) } else { json!({"tracks": tracks}) });
+        return true;
+    }
+    // Playlist compositing: move the selected track's edit cursor through the
+    // previous/next playlist. SoundCraft's playlist selector is the equivalent
+    // state transition even when the lane itself is not currently expanded.
+    if m.shift && !m.command && !m.ctrl && !m.alt {
+        select_adjacent_playlist(app, key == Key::ArrowDown);
+        return true;
+    }
+    // Ctrl+Shift+Up/Down nudge clip gain off macOS too (the registry's Ctrl is the Mac Control key).
+    if !mac && m.ctrl && m.shift && !m.alt {
+        let id = if key == Key::ArrowUp { "clip.gain_nudge_up" } else { "clip.gain_nudge_down" };
+        let _ = app.run(id, json!({}));
+        return true;
+    }
+    // Pro Tools moves the insertion to the end with Up and to the start with Down.
+    if plain && app.ui.window == MainWindow::Edit {
+        let s = app.engine.session();
+        let sel = s.edit.selection;
+        if app.is_playing() {
+            let at = app.position();
+            let params =
+                if key == Key::ArrowDown { json!({"start": at, "end": sel.end.max(at)}) } else { json!({"start": sel.start.min(at), "end": at}) };
+            let _ = app.run("edit.select", params);
+        } else if !repeat {
+            let at = if key == Key::ArrowUp { sel.end } else { sel.start };
+            let _ = app.run("edit.select", json!({"start": at}));
+        }
+        return true;
+    }
+    false
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -865,31 +945,8 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("view.zoom_preset", json!({"preset": digit(key)}));
             true
         }
-        // The MIDI editor owns the complete Pro Tools MIDI Note Editing arrow family while the
-        // pointer is over its piano roll. Without this guard, Ctrl/Alt/Cmd arrows are consumed by
-        // track height, MIDI Record Enable, auditioning, or Clip Gain before note_keys sees them.
-        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight if piano_roll_has_pointer(app) => true,
-        // Pro Tools' MIDI Record Enable navigation takes priority when a MIDI/Instrument
-        // track is armed; otherwise the same chord changes track height.
-        Key::ArrowUp | Key::ArrowDown if (m.ctrl || mods_match(Modifiers::COMMAND, m, mac)) && !m.alt && !m.shift && midi_record_enabled(app) => {
-            move_midi_record_enable(app, key == Key::ArrowDown);
-            true
-        }
-        // Pro Tools' Control+Up/Down track height, on Ctrl off macOS too (its Start key isn't available there).
-        Key::ArrowUp | Key::ArrowDown if m.ctrl && (m.alt || !m.shift) => {
-            let s = app.engine.session();
-            let tracks = crate::edit_window::height_targets(s, m, &s.edit.selected_tracks);
-            let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
-            let _ = app.run(id, if tracks.is_empty() { json!({}) } else { json!({"tracks": tracks}) });
-            true
-        }
-        // Playlist compositing: move the selected track's edit cursor through the
-        // previous/next playlist. SoundCraft's playlist selector is the equivalent
-        // state transition even when the lane itself is not currently expanded.
-        Key::ArrowUp | Key::ArrowDown if m.shift && !m.command && !m.ctrl && !m.alt => {
-            select_adjacent_playlist(app, key == Key::ArrowDown);
-            true
-        }
+        Key::ArrowUp | Key::ArrowDown if arrow_vertical_key(app, key, m, mac, false) => true,
+        Key::ArrowLeft | Key::ArrowRight if piano_roll_has_pointer(app) => true,
         // Pro Tools auditioning: Alt plays by pre-roll, Cmd/Ctrl by post-roll,
         // and both together through the selected edge.
         Key::ArrowLeft | Key::ArrowRight if m.alt && !m.command && !m.ctrl && !m.shift => {
@@ -907,28 +964,6 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Extend Edit Down is Control+Shift+;, which macOS sends as Control+:.
         Key::Semicolon | Key::Colon if mac && m.ctrl && m.shift && !m.alt && !m.command => {
             let _ = app.run("edit.extend_selection_down", json!({}));
-            true
-        }
-        // Ctrl+Shift+Up/Down nudge clip gain off macOS too (the registry's Ctrl is the Mac Control key).
-        Key::ArrowUp | Key::ArrowDown if !mac && m.ctrl && m.shift && !m.alt => {
-            let id = if key == Key::ArrowUp { "clip.gain_nudge_up" } else { "clip.gain_nudge_down" };
-            let _ = app.run(id, json!({}));
-            true
-        }
-        // Pro Tools moves the insertion to the end with Up and to the start with Down.
-        // The MIDI editor keeps ownership of plain arrows while the pointer is over its piano roll.
-        Key::ArrowUp | Key::ArrowDown if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
-            let s = app.engine.session();
-            let sel = s.edit.selection;
-            if app.is_playing() {
-                let at = app.position();
-                let params =
-                    if key == Key::ArrowDown { json!({"start": at, "end": sel.end.max(at)}) } else { json!({"start": sel.start.min(at), "end": at}) };
-                let _ = app.run("edit.select", params);
-            } else {
-                let at = if key == Key::ArrowUp { sel.end } else { sel.start };
-                let _ = app.run("edit.select", json!({"start": at}));
-            }
             true
         }
         // With an edit selection (a selected clip makes one), Left/Right centre the Edit window on its start/end.
@@ -1527,5 +1562,18 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn holding_arrow_down_repeats_continuously() {
+        let mut app = app_with_selection();
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let t = app.engine.session().tracks[0].id;
+        let h0 = app.engine.session().track(t).unwrap().height;
+        assert!(super::repeating_fixed(&mut app, Key::ArrowDown, ctrl, false));
+        let h1 = app.engine.session().track(t).unwrap().height;
+        assert!(super::repeating_fixed(&mut app, Key::ArrowDown, ctrl, false));
+        let h2 = app.engine.session().track(t).unwrap().height;
+        assert!(h1 != h0 && h2 != h1 && h2 != h0, "expected repeated height decrease: {h0:?} -> {h1:?} -> {h2:?}");
     }
 }

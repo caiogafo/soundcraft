@@ -57,10 +57,17 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         }
     };
     let lower = p.to_ascii_lowercase();
-    let r = if lower.ends_with(".scraft") {
+    let is_video = matches!(
+        std::path::Path::new(&lower).extension().and_then(std::ffi::OsStr::to_str),
+        Some("mov" | "mp4" | "m4v" | "mkv" | "avi" | "webm" | "mxf" | "mpg" | "mpeg")
+    );
+    let r = if lower.ends_with(".scraft") || lower.ends_with(".ptx") {
         run_or_ask(app, "session.open", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
+    } else if is_video {
+        let at = app.engine.session().edit.selection.start;
+        app.run("file.import_video", json!({"path": p, "at": at}))
     } else {
         let at = app.engine.session().edit.selection.start;
         crate::import::start(app, json!({"path": p, "at": at}));

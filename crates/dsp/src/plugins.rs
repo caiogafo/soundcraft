@@ -5,8 +5,10 @@ pub mod drums;
 pub mod dynamics;
 pub mod eq;
 pub mod harmonic;
+pub mod mastering;
 pub mod modulation;
 pub mod pitch;
+pub mod restoration;
 pub mod reverb;
 pub mod sampler;
 pub mod strip;
@@ -19,13 +21,19 @@ use crate::{Plugin, PluginInfo};
 pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &eq::EQ1_INFO,
     &eq::EQ7_INFO,
+    &restoration::SPECTRAL_INFO,
     &dynamics::COMP_INFO,
     &dynamics::GATE_INFO,
     &dynamics::DEESS_INFO,
     &dynamics::MAX_INFO,
+    &mastering::TPL_INFO,
+    &mastering::VOX_RIDER_INFO,
+    &mastering::WAVE_RIDER_INFO,
+    &restoration::DECLICK_INFO,
     &strip::STRIP_INFO,
     &reverb::ROOM_INFO,
     &reverb::PLATE_INFO,
+    &restoration::HALL_INFO,
     &modulation::DELAY_INFO,
     &auto_pan::AUTOPAN_INFO,
     &modulation::CHORUS_INFO,
@@ -44,6 +52,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &utility::DC_INFO,
     &utility::GEN_INFO,
     &utility::DITHER_INFO,
+    &mastering::LKFS_INFO,
     &synth::SYNTH_INFO,
     &drums::DRUM_INFO,
     &sampler::SAMPLER_INFO,
@@ -54,13 +63,19 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
     Some(match id {
         "eq_1band" => Box::new(eq::Eq1::new()),
         "eq_7band" => Box::new(eq::Eq7::new()),
+        "spectral_sculptor" => Box::new(restoration::SpectralSculptor::new()),
         "compressor" => Box::new(dynamics::Compressor::new()),
         "expander_gate" => Box::new(dynamics::ExpanderGate::new()),
         "de_esser" => Box::new(dynamics::DeEsser::new()),
         "maximizer" => Box::new(dynamics::Maximizer::new()),
+        "true_peak_limiter" => Box::new(mastering::TruePeakLimiter::new()),
+        "vox_rider" => Box::new(mastering::LevelRider::vox()),
+        "wave_rider" => Box::new(mastering::LevelRider::wave()),
+        "declick" => Box::new(restoration::DeClick::new()),
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
         "room_reverb" => Box::new(reverb::Reverb::room()),
         "plate_reverb" => Box::new(reverb::Reverb::plate()),
+        "hall_reverb" => Box::new(restoration::HallReverb::new()),
         "mod_delay" => Box::new(modulation::ModDelay::new()),
         "auto_pan" => Box::new(auto_pan::AutoPan::new()),
         "chorus" => Box::new(modulation::ModFx::chorus()),
@@ -79,6 +94,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "dc_offset_removal" => Box::new(utility::DcRemoval::new()),
         "signal_generator" => Box::new(utility::SignalGenerator::new()),
         "dither" => Box::new(utility::Dither::new()),
+        "lkfs_meter" => Box::new(mastering::LkfsMeter::new()),
         "subtractive_synth" => Box::new(synth::SubtractiveSynth::new()),
         "drum_synth" => Box::new(drums::DrumSynth::new()),
         "sampler" => Box::new(sampler::Sampler::new()),

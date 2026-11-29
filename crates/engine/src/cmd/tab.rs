@@ -45,13 +45,14 @@ fn tab(e: &mut Engine, p: &Value) -> Result<Value> {
         },
     };
     let Some(r) = next else { return Ok(json!({"selection": sel})) };
+    let playing = e.transport.playing;
     let s = e.session_mut();
     s.edit.selection = r;
     s.edit.selected_clips.clear();
     if s.edit.link_timeline_edit {
         s.edit.timeline_selection = r;
     }
-    if !extend {
+    if !extend && !playing {
         s.edit.playhead = r.start;
         e.transport_requests.push(TransportRequest::Locate(r.start));
     }
@@ -293,5 +294,18 @@ mod tests {
             assert!((stops[i] - at(want)).abs() < 256, "{stops:?}");
         }
         assert_eq!([stops[1], stops[3], stops[5]], [on, off, at(4.0)]);
+    }
+
+    #[test]
+    fn tab_while_playing_moves_selection_without_locating_transport() {
+        let mut s = Session::new("t", SampleRate::HZ_48000);
+        let t = audio_track(&mut s, "A", &[(1.0, 2.0), (5.0, 2.0)], vec![0.0; at(2.0) as usize]);
+        let mut e = Engine::new(s);
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 0})).unwrap();
+        e.transport_requests.clear();
+        e.transport.playing = true;
+        assert_eq!(tab(&mut e, false, false), (at(1.0), at(1.0)));
+        assert!(e.transport_requests.is_empty(), "tab during playback must not locate or interrupt transport");
+        assert!(e.transport.playing);
     }
 }

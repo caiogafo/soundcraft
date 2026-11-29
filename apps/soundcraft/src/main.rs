@@ -150,8 +150,9 @@ fn services() -> Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
             let d = rfd::FileDialog::new();
             let d = match purpose {
-                "session.open" => d.add_filter("SoundCraft Session", &["scraft"]),
+                "session.open" => d.add_filter("SoundCraft Session", &["scraft", "ptx"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
+                "file.import_video" => d.add_filter("Video", &["mov", "mp4", "m4v", "mkv", "avi", "webm", "mxf", "mpg", "mpeg"]),
                 _ => d.add_filter("Audio", craft_audio::DECODE_EXTENSIONS),
             };
             d.pick_file()

@@ -91,7 +91,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
         s.sources.iter().filter(|src| !s.pool.contains(src.id)).count()
     };
     if offline_count > 0
-        && ui.button(format!("Load Offline ({offline_count})")).on_hover_text("Load offline audio clips that fit in free RAM").clicked()
+        && ui.button(format!("Load into RAM ({offline_count})")).on_hover_text("Load unloaded audio clips that fit in free RAM").clicked()
     {
         let _ = app.run("session.load_offline", json!({}));
     }
@@ -122,7 +122,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
                 .enumerate()
                 .filter_map(|(offset, row)| match *row {
                     ClipRow::Source(i) => s.sources.get(i).map(|src| {
-                        let offline = if s.pool.contains(src.id) { "" } else { " [offline]" };
+                        let offline = if s.pool.contains(src.id) { "" } else { " [unloaded]" };
                         (
                             shown_start + offset,
                             src.id.0,
@@ -151,7 +151,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), if whole { Sense::click_and_drag() } else { Sense::click() });
             resp.context_menu(|ui| {
                 if whole {
-                    if !app.engine.session().pool.contains(SourceId(id)) && ui.button("Load Offline Clip").clicked() {
+                    if !app.engine.session().pool.contains(SourceId(id)) && ui.button("Load into RAM").clicked() {
                         let _ = app.run("session.load_offline", json!({"source": id}));
                         ui.close();
                     }

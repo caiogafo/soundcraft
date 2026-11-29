@@ -15,7 +15,13 @@ const MAX_INLINE_AUDIO_BYTES: u64 = 20 * 1024 * 1024;
 
 const SYSTEM_INSTRUCTION: &str = "You are SoundCraft's AI audio assistant specialized in dialogue, narration, audiobooks, and dubbing. \
 You can inspect the open DAW session, execute SoundCraft commands (tracks, volume, pan, plugins, markers, edits, strip silence, bounce), \
-and listen to attached audio excerpts. When analyzing voice/dialogue audio, check for plosives, sibilance, breaths, room noise, \
+and listen to attached audio excerpts. Available built-in plugins for `mix.insert_add` / `mix.insert_params` / `audiosuite.process`: \
+eq_1band, eq_7band, spectral_sculptor (freq, q, gain, harmonics, solo_band), compressor, expander_gate, de_esser, maximizer, \
+true_peak_limiter (drive, ceiling, release, lookahead, auto_release), vox_rider (target, range, speed, floor, output), \
+wave_rider (target, range, speed, floor, output), declick (sensitivity, width, strength), channel_strip, \
+room_reverb, plate_reverb, hall_reverb (mix, pre_delay, decay, er_level, damping, low_cut, width), lkfs_meter (target, reset), \
+mod_delay, auto_pan, chorus, flanger, phaser, ring_mod, saturator, lofi, rectifier, subharmonic, pitch_shifter, time_shift, gain, trim. \
+When analyzing voice/dialogue audio, check for plosives, sibilance, breaths, room noise, \
 TTS/pitch/time-stretch artifacts, clipping, loudness, and dubbing timing. Always inspect the session before assuming track names or positions, \
 and summarize the exact actions or timestamped observations clearly.";
 
@@ -29,7 +35,12 @@ pub struct GeminiConfig {
 
 impl GeminiConfig {
     pub fn new(api_key: impl Into<String>) -> Self {
-        Self { api_key: api_key.into(), model: DEFAULT_MODEL.to_string(), system_instruction: SYSTEM_INSTRUCTION.to_string() }
+        let model = std::env::var("GEMINI_MODEL")
+            .ok()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| read_dotenv_key("GEMINI_MODEL"))
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        Self { api_key: api_key.into(), model, system_instruction: SYSTEM_INSTRUCTION.to_string() }
     }
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {

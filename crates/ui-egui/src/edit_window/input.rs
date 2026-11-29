@@ -472,8 +472,16 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         && let Some(c) = &hit
     {
         let _ = app.run("edit.select", json!({"clips": [c.id.0]}));
+        if let ClipContent::Audio { source, .. } = c.content
+            && !app.engine.session().pool.contains(source)
+        {
+            let _ = app.run("session.load_offline", json!({"source": source.0}));
+        }
         if eff == Tool::Grabber && matches!(c.content, ClipContent::Midi { .. }) {
             app.ui.show_midi_editor = true;
+        }
+        if eff == Tool::Grabber && matches!(c.content, ClipContent::Video { .. }) {
+            app.ui.show_video = true;
         }
     }
 }

@@ -224,12 +224,9 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
     let sel_secs = (sel.end.saturating_sub(sel.start)).max(0) as f64 / f64::from(sr);
     let has_sel = sel.end > sel.start;
 
-    egui::Window::new("AI Assistant (gemini-4-argon)")
-        .id(egui::Id::unique("AI Assistant"))
-        .open(&mut open)
-        .default_size(vec2(460.0, 480.0))
-        .resizable(true)
-        .show(ctx, |ui| {
+    egui::Window::new("AI Assistant").id(egui::Id::unique("AI Assistant")).open(&mut open).default_size(vec2(460.0, 480.0)).resizable(true).show(
+        ctx,
+        |ui| {
             let Ok(mut rt) = slot.lock() else { return };
             let busy = rt.pending.is_some();
 
@@ -329,7 +326,8 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                 rt.history.push(ChatEntry { is_user: true, text: prompt.clone(), audio_note });
                 rt.pending = Some(spawn_request(ctx.clone(), app.engine.session_arc(), key, prompt, chunks));
             }
-        });
+        },
+    );
 
     app.extra.show_ai_assistant = open;
 }

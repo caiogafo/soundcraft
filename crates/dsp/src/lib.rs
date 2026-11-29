@@ -27,6 +27,7 @@ mod util;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::eq::{eq1_response, eq7_response};
+pub use plugins::mastering::live_lkfs;
 
 use std::sync::Arc;
 
