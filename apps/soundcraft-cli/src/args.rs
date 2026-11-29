@@ -225,7 +225,7 @@ pub(crate) struct McpArgs {
     pub(crate) automation: AutomationArgs,
 }
 
-/// Ask the Gemini AI assistant (`gemini-4-argon` by default) to inspect/edit SoundCraft or analyze audio
+/// Ask the Gemini AI assistant (`gemini-4-neon` by default) to inspect/edit SoundCraft or analyze audio
 #[derive(Args)]
 pub(crate) struct AskArgs {
     /// Prompt for the assistant

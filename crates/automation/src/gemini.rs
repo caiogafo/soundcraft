@@ -1,6 +1,6 @@
 //! Gemini Interactions API client for controlling SoundCraft and analyzing audio.
 //!
-//! Defaults to `gemini-4-argon` and uses the `GEMINI_API_KEY` (provided at runtime, never stored
+//! Defaults to `gemini-4-neon` and uses the `GEMINI_API_KEY` (provided at runtime, never stored
 //! in the repository).
 
 use crate::{Backend, mcp};
@@ -8,7 +8,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub const DEFAULT_MODEL: &str = "gemini-4-argon";
+pub const DEFAULT_MODEL: &str = "gemini-4-neon";
 pub const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const MAX_TOOL_ROUNDS: usize = 12;
 const MAX_INLINE_AUDIO_BYTES: u64 = 20 * 1024 * 1024;
@@ -262,8 +262,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_model_is_gemini_4_argon() {
-        assert_eq!(GeminiConfig::new("test-key").model, "gemini-4-argon");
+    fn default_model_is_gemini_4_neon() {
+        assert_eq!(DEFAULT_MODEL, "gemini-4-neon");
     }
 
     #[test]

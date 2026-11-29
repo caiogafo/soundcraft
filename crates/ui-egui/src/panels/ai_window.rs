@@ -254,13 +254,13 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
             ScrollArea::vertical().auto_shrink([false, false]).max_height(300.0).stick_to_bottom(true).show(ui, |ui| {
                 if rt.history.is_empty() {
                     ui.label(
-                        RichText::new("Select an excerpt on the timeline (optional) and ask gemini-4-argon to analyze it or edit the session.")
+                        RichText::new("Select an excerpt on the timeline (optional) and ask gemini-4-neon to analyze it or edit the session.")
                             .font(regular(12.0))
                             .color(t.mute),
                     );
                 }
                 for msg in &rt.history {
-                    let who = if msg.is_user { "You" } else { "gemini-4-argon" };
+                    let who = if msg.is_user { "You" } else { "gemini-4-neon" };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(who).font(bold(11.5)).color(if msg.is_user { t.accent } else { t.text }));
                         if let Some(note) = &msg.audio_note {
@@ -273,7 +273,7 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Analyzing with gemini-4-argon…").font(regular(11.5)).color(t.mute));
+                        ui.label(RichText::new("Analyzing with gemini-4-neon…").font(regular(11.5)).color(t.mute));
                     });
                 }
             });
