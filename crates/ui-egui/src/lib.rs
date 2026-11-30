@@ -121,6 +121,9 @@ pub struct UiState {
     /// The send in the Send window (track, slot).
     #[serde(skip)]
     pub send_window: Option<(TrackId, usize)>,
+    /// Tracks with an open floating Track Output window (VU meters, peak dB, fader, stereo/surround pan).
+    #[serde(skip)]
+    pub output_windows: Vec<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
     pub show_automation: bool,
@@ -170,6 +173,9 @@ pub struct UiState {
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
+    /// Per-user Gemini API key stored locally in preferences so each user uses their own account.
+    #[serde(default)]
+    pub gemini_api_key: String,
     /// Appearance (`ui.theme`): dark by default, light or follow the system on request.
     pub theme: theme::ThemeMode,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
@@ -216,6 +222,7 @@ impl Default for UiState {
             track_tint: 0.5,
             plugin_windows: Vec::new(),
             send_window: None,
+            output_windows: Vec::new(),
             audiosuite: None,
             status: String::new(),
             show_automation: false,
@@ -254,6 +261,7 @@ impl Default for UiState {
             workspace_dir: String::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
+            gemini_api_key: String::new(),
             theme: theme::ThemeMode::Dark,
             window_size: [1600.0, 1000.0],
             window_maximized: false,
@@ -301,6 +309,7 @@ pub enum Gesture {
     Fader { track: TrackId, start_db: f32 },
     SendFader { track: TrackId, slot: usize },
     ClipGain { clip: soundcraft_model::ClipId, track: TrackId, pos: f32, anchor: (f32, f32), fine: bool, fader_bottom: egui::Pos2 },
+    ClipGainPoint { clip: soundcraft_model::ClipId, track: TrackId, rel: Samples, lock_time: bool },
     Pencil { track: TrackId, points: Vec<(Samples, f32)> },
     Breakpoint { track: TrackId, param: soundcraft_model::AutoParam, at: Samples, lock_time: bool, target_value: Option<f32> },
     AutoLine { track: TrackId, param: soundcraft_model::AutoParam, range: Option<Range> },

@@ -41,9 +41,12 @@ fn state_slot(ctx: &egui::Context) -> Arc<Mutex<AiRuntime>> {
     })
 }
 
-fn resolve_api_key(override_key: &str) -> String {
+fn resolve_api_key(user_saved: &str, override_key: &str) -> String {
     if !override_key.trim().is_empty() {
         return override_key.trim().to_string();
+    }
+    if !user_saved.trim().is_empty() {
+        return user_saved.trim().to_string();
     }
     if let Ok(v) = std::env::var("GEMINI_API_KEY")
         && !v.trim().is_empty()
@@ -224,28 +227,46 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
     let sel_secs = (sel.end.saturating_sub(sel.start)).max(0) as f64 / f64::from(sr);
     let has_sel = sel.end > sel.start;
 
-    egui::Window::new("AI Assistant").id(egui::Id::unique("AI Assistant")).open(&mut open).default_size(vec2(460.0, 480.0)).resizable(true).show(
-        ctx,
-        |ui| {
+    egui::Window::new(crate::localization::text("AI Assistant"))
+        .id(egui::Id::unique("AI Assistant"))
+        .open(&mut open)
+        .default_size(vec2(460.0, 480.0))
+        .resizable(true)
+        .show(ctx, |ui| {
             let Ok(mut rt) = slot.lock() else { return };
             let busy = rt.pending.is_some();
 
             ui.horizontal(|ui| {
-                let has_key = !resolve_api_key(&rt.api_key_override).is_empty();
-                let status = if has_key { "API key: ready" } else { "API key: missing" };
+                let has_key = !resolve_api_key(&app.ui.gemini_api_key, &rt.api_key_override).is_empty();
+                let status = crate::localization::text(if has_key { "AI account: connected" } else { "AI account: not connected" });
                 let color = if has_key { Color32::from_rgb(100, 200, 120) } else { Color32::from_rgb(230, 110, 90) };
                 ui.label(RichText::new(status).font(mono(11.0)).color(color));
+                if !app.ui.gemini_api_key.is_empty() && ui.small_button(crate::localization::text("Disconnect")).clicked() && !busy {
+                    app.ui.gemini_api_key.clear();
+                    rt.api_key_override.clear();
+                    app.recent_changed = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Clear").clicked() && !busy {
+                    if ui.button(crate::localization::text("Clear")).clicked() && !busy {
                         rt.history.clear();
                     }
                 });
             });
 
-            if resolve_api_key(&rt.api_key_override).is_empty() {
+            if resolve_api_key(&app.ui.gemini_api_key, &rt.api_key_override).is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("GEMINI_API_KEY:").font(regular(11.5)));
-                    ui.add(egui::TextEdit::singleline(&mut rt.api_key_override).password(true).hint_text("or set in .env"));
+                    ui.label(RichText::new(crate::localization::text("Your Gemini Key:")).font(regular(11.5)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut rt.api_key_override)
+                            .desired_width(220.0)
+                            .password(true)
+                            .hint_text(crate::localization::text("Paste your own Gemini API key")),
+                    );
+                    if ui.button(crate::localization::text("Save Key")).clicked() && !rt.api_key_override.trim().is_empty() {
+                        app.ui.gemini_api_key = rt.api_key_override.trim().to_string();
+                        rt.api_key_override.clear();
+                        app.recent_changed = true;
+                    }
                 });
             }
 
@@ -254,13 +275,15 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
             ScrollArea::vertical().auto_shrink([false, false]).max_height(300.0).stick_to_bottom(true).show(ui, |ui| {
                 if rt.history.is_empty() {
                     ui.label(
-                        RichText::new("Select an excerpt on the timeline (optional) and ask gemini-4-neon to analyze it or edit the session.")
-                            .font(regular(12.0))
-                            .color(t.mute),
+                        RichText::new(crate::localization::text(
+                            "Select an excerpt on the timeline (optional) and ask Gemini to analyze it or edit the session.",
+                        ))
+                        .font(regular(12.0))
+                        .color(t.mute),
                     );
                 }
                 for msg in &rt.history {
-                    let who = if msg.is_user { "You" } else { "gemini-4-neon" };
+                    let who = if msg.is_user { crate::localization::text("You") } else { "Gemini" };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(who).font(bold(11.5)).color(if msg.is_user { t.accent } else { t.text }));
                         if let Some(note) = &msg.audio_note {
@@ -273,7 +296,7 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Analyzing with gemini-4-neon…").font(regular(11.5)).color(t.mute));
+                        ui.label(RichText::new(crate::localization::text("Analyzing audio & session…")).font(regular(11.5)).color(t.mute));
                     });
                 }
             });
@@ -281,8 +304,8 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
 
             ui.horizontal(|ui| {
-                ui.checkbox(&mut rt.send_selection_audio, "Send selection audio");
-                let sel_label = if has_sel { format!("({sel_secs:.1} s)") } else { "(no timeline selection)".into() };
+                ui.checkbox(&mut rt.send_selection_audio, crate::localization::text("Send selection audio"));
+                let sel_label = if has_sel { format!("({sel_secs:.1} s)") } else { crate::localization::text("(no timeline selection)").to_string() };
                 ui.label(RichText::new(sel_label).font(mono(11.0)).color(t.mute));
             });
 
@@ -290,12 +313,19 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 let resp = ui.add_sized(
                     vec2(ui.available_width() - 68.0, 52.0),
-                    egui::TextEdit::multiline(&mut rt.prompt).hint_text("Ask about the selected audio or tell SoundCraft what to do…"),
+                    egui::TextEdit::multiline(&mut rt.prompt)
+                        .hint_text(crate::localization::text("Ask about the selected audio or tell SoundCraft what to do…")),
                 );
                 if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
                     send_now = true;
                 }
-                if ui.add_enabled(!busy && !rt.prompt.trim().is_empty(), egui::Button::new("Send").min_size(vec2(60.0, 52.0))).clicked() {
+                if ui
+                    .add_enabled(
+                        !busy && !rt.prompt.trim().is_empty(),
+                        egui::Button::new(crate::localization::text("Send")).min_size(vec2(60.0, 52.0)),
+                    )
+                    .clicked()
+                {
                     send_now = true;
                 }
             });
@@ -303,7 +333,7 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
             if send_now && !busy && !rt.prompt.trim().is_empty() {
                 let prompt = rt.prompt.trim().to_string();
                 rt.prompt.clear();
-                let key = resolve_api_key(&rt.api_key_override);
+                let key = resolve_api_key(&app.ui.gemini_api_key, &rt.api_key_override);
                 let (chunks, audio_note) = if rt.send_selection_audio && has_sel {
                     match render_selection_wavs(app.engine.session(), sel) {
                         Ok((chunks, secs)) => {
@@ -326,8 +356,7 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                 rt.history.push(ChatEntry { is_user: true, text: prompt.clone(), audio_note });
                 rt.pending = Some(spawn_request(ctx.clone(), app.engine.session_arc(), key, prompt, chunks));
             }
-        },
-    );
+        });
 
     app.extra.show_ai_assistant = open;
 }

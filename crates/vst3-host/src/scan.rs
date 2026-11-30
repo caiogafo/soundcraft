@@ -265,6 +265,137 @@ pub fn is_instrument<S: AsRef<str>>(subs: &[S]) -> bool {
     subs.first().is_some_and(|f| f.as_ref().eq_ignore_ascii_case("Instrument"))
 }
 
+/// Largest `moduleinfo.json` read without loading the binary (hostile-input bound).
+const MAX_MODULEINFO_BYTES: u64 = 4 << 20;
+
+/// Swaps the first three COM `GUID` fields (`u32`, `u16`, `u16`) between canonical `moduleinfo.json`
+/// UID order and Windows `COM_COMPATIBLE` `TUID` memory order. The operation is its own inverse.
+pub fn swap_com_uid(c: &[u8; 16]) -> [u8; 16] {
+    [c[3], c[2], c[1], c[0], c[5], c[4], c[7], c[6], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]
+}
+
+/// Reads static VST 3.7.5+ `moduleinfo.json` descriptors from a `.vst3` bundle without `dlopen`ing
+/// its binary (avoiding UI freezes and license popups from unactivated iLok plugins during scan).
+pub fn read_moduleinfo(path: &Path) -> Option<Vec<crate::Vst3Descriptor>> {
+    read_moduleinfo_for(Os::current(), path)
+}
+
+/// [`read_moduleinfo`] for a given OS layout (testable everywhere).
+pub fn read_moduleinfo_for(os: Os, path: &Path) -> Option<Vec<crate::Vst3Descriptor>> {
+    bundle_binary_for(os, path)?;
+    let candidates = [path.join("Contents/Resources/moduleinfo.json"), path.join("Contents/moduleinfo.json")];
+    let info_path = candidates.into_iter().find(|p| p.is_file())?;
+    let md = std::fs::metadata(&info_path).ok()?;
+    if md.len() > MAX_MODULEINFO_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&info_path).ok()?;
+    parse_moduleinfo_json(os, path, &raw)
+}
+
+fn parse_moduleinfo_json(os: Os, bundle_path: &Path, raw: &str) -> Option<Vec<crate::Vst3Descriptor>> {
+    let cleaned = sanitize_json5(raw);
+    let root: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
+    let classes = root.get("Classes")?.as_array()?;
+    let fallback_vendor = root
+        .get("Factory Info")
+        .and_then(|f| f.get("Vendor"))
+        .or_else(|| root.get("Vendor"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let fallback_version = root.get("Version").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    let mut out = Vec::new();
+    for cls in classes.iter().take(1024) {
+        if let Some(d) = descriptor_from_json_class(os, bundle_path, cls, fallback_vendor, fallback_version) {
+            out.push(d);
+        }
+    }
+    Some(out)
+}
+
+fn descriptor_from_json_class(
+    os: Os,
+    bundle_path: &Path,
+    cls: &serde_json::Value,
+    fallback_vendor: &str,
+    fallback_version: &str,
+) -> Option<crate::Vst3Descriptor> {
+    if cls.get("Category")?.as_str()?.trim() != crate::AUDIO_MODULE_CLASS {
+        return None;
+    }
+    let raw_cid: String = cls.get("CID")?.as_str()?.chars().filter(char::is_ascii_hexdigit).collect();
+    let mut cid = crate::parse_id(&format!("{}{raw_cid}", crate::ID_PREFIX))?;
+    if os == Os::Windows {
+        cid = swap_com_uid(&cid);
+    }
+    let class_id: String = cid.iter().map(|b| format!("{b:02X}")).collect();
+    let subs = match cls.get("Sub Categories") {
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(serde_json::Value::as_str).flat_map(split_sub_categories).take(32).collect(),
+        Some(serde_json::Value::String(s)) => split_sub_categories(s),
+        _ => Vec::new(),
+    };
+    let name = cls.get("Name").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    let vendor = cls.get("Vendor").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback_vendor);
+    let version = cls.get("Version").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback_version);
+    let sdk_version = cls.get("SDKVersion").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
+    Some(crate::Vst3Descriptor {
+        id: format!("{}{class_id}", crate::ID_PREFIX),
+        class_id,
+        name: if name.is_empty() { "VST3 plugin".to_string() } else { name.to_string() },
+        vendor: vendor.to_string(),
+        version: version.to_string(),
+        sdk_version,
+        category: category_from_sub_categories(&subs),
+        is_instrument: is_instrument(&subs),
+        sub_categories: subs,
+        path: bundle_path.to_path_buf(),
+    })
+}
+
+/// Strips JSON5-style trailing commas (which Steinberg's `moduleinfotool` emits) outside strings.
+fn sanitize_json5(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            out.push(b);
+            i += 1;
+        } else if b == b',' && next_non_ws(bytes, i + 1).is_some_and(|n| n == b'}' || n == b']') {
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn next_non_ws(bytes: &[u8], mut i: usize) -> Option<u8> {
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_whitespace() {
+            return Some(b);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +620,53 @@ mod tests {
         assert_eq!(split_sub_categories(" Fx || Delay |"), vec!["Fx", "Delay"]);
         assert!(is_instrument(&split_sub_categories("Instrument|Sampler")));
         assert!(!is_instrument(&split_sub_categories("Fx|Instrument")));
+    }
+
+    #[test]
+    fn moduleinfo_json_parses_trailing_commas_and_skips_non_audio_classes() {
+        let d = tmp("moduleinfo");
+        let b = d.join("TestVerb.vst3");
+        std::fs::create_dir_all(b.join("Contents/MacOS")).unwrap();
+        std::fs::write(b.join("Contents/MacOS/TestVerb"), b"stub").unwrap();
+        std::fs::create_dir_all(b.join("Contents/Resources")).unwrap();
+        std::fs::write(
+            b.join("Contents/Resources/moduleinfo.json"),
+            br#"{
+                "Name": "TestVerb",
+                "Version": "1.2.0",
+                "Factory Info": { "Vendor": "LiquidTest", },
+                "Classes": [
+                    {
+                        "CID": "ABCDEF019182FAEB0011223344556677",
+                        "Category": "Audio Module Class",
+                        "Name": "Cinematic Hall",
+                        "SDKVersion": "VST 3.7.8",
+                        "Sub Categories": ["Fx", "Reverb",],
+                    },
+                    {
+                        "CID": "11111111222222223333333344444444",
+                        "Category": "Component Controller Class",
+                        "Name": "Cinematic Hall Controller",
+                    },
+                ],
+            }"#,
+        )
+        .unwrap();
+        let mac = read_moduleinfo_for(Os::MacOs, &b).unwrap();
+        assert_eq!(mac.len(), 1);
+        assert_eq!(mac[0].id, "vst3:ABCDEF019182FAEB0011223344556677");
+        assert_eq!(mac[0].name, "Cinematic Hall");
+        assert_eq!(mac[0].vendor, "LiquidTest");
+        assert_eq!(mac[0].version, "1.2.0");
+        assert_eq!(mac[0].category, Category::Reverb);
+        assert!(!mac[0].is_instrument);
+        // Without a binary for Windows, Windows scan skips the macOS-only bundle.
+        assert!(read_moduleinfo_for(Os::Windows, &b).is_none());
+        let win = arch_dirs(Os::Windows)[0];
+        std::fs::create_dir_all(b.join(format!("Contents/{win}"))).unwrap();
+        std::fs::write(b.join(format!("Contents/{win}/TestVerb.vst3")), b"stub").unwrap();
+        let win_ds = read_moduleinfo_for(Os::Windows, &b).unwrap();
+        assert_eq!(win_ds[0].class_id, "01EFCDAB8291EBFA0011223344556677");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

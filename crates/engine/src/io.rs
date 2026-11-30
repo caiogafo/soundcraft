@@ -271,20 +271,32 @@ pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Res
 /// Import a movie: a Video track clip spanning the picture (the movie is referenced by `path`,
 /// never copied) plus its audio on a new audio track when it has a usable audio stream. Fails
 /// only when the file has neither a readable picture nor audio.
+/// Import a movie file: decode its picture metadata onto a Video track and, when `with_audio` is
+/// true, import its audio stream onto a new audio track at `at`.
 pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
+    import_video_bytes_with(e, path, bytes, at, true)
+}
+
+/// [`import_video_bytes`] with explicit control over whether the movie's audio stream is imported.
+pub fn import_video_bytes_with(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples, with_audio: bool) -> Result<Value> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
     let ext = Path::new(path).extension().and_then(OsStr::to_str).unwrap_or("mp4").to_ascii_lowercase();
     let bytes: Arc<[u8]> = bytes.into();
     let movie = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone());
-    let audio_name = format!("{stem} audio.{}", if ext == "mov" { "mp4" } else { ext.as_str() });
-    let audio = import_audio_bytes(e, &audio_name, &bytes, Some(path), None, at);
+    let audio = if with_audio {
+        let audio_name = format!("{stem} audio.{}", if ext == "mov" { "mp4" } else { ext.as_str() });
+        Some(import_audio_bytes(e, &audio_name, &bytes, Some(path), None, at))
+    } else {
+        None
+    };
     let info = match (movie, &audio) {
         (Ok(info), _) => info,
-        (Err(verr), Ok(a)) => {
+        (Err(verr), Some(Ok(a))) => {
             e.message(format!("{stem}: imported the audio; no picture ({verr})"));
             return Ok(json!({"audio": a, "video": Value::Null, "video_error": verr.to_string()}));
         }
-        (Err(verr), Err(aerr)) => return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})"))),
+        (Err(verr), Some(Err(aerr))) => return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})"))),
+        (Err(verr), None) => return Err(EngineError::Io(format!("{path}: {verr}"))),
     };
     let abs = std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
     let s = e.session_mut();
@@ -321,13 +333,13 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
     if !info.decodable {
         e.message(format!("{stem}: {} pictures cannot be shown yet; the Video track shows the clip only", info.codec_detail));
     }
-    if let Err(err) = &audio {
+    if let Some(Err(err)) = &audio {
         e.message(format!("{stem}: no usable audio stream ({err})"));
     }
     Ok(json!({
         "video": {"track": track, "clip": cid, "source": vid, "length": len, "info": info},
-        "audio": audio.as_ref().ok(),
-        "audio_error": audio.as_ref().err().map(ToString::to_string),
+        "audio": audio.as_ref().and_then(|r| r.as_ref().ok()),
+        "audio_error": audio.as_ref().and_then(|r| r.as_ref().err()).map(ToString::to_string),
     }))
 }
 
@@ -335,32 +347,56 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
 /// bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
-/// Output channel layout override for [`Bounce::new_folded`].
+/// Output channel layout override for [`Bounce::new_folded`] and [`Bounce::new_spec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BounceFold {
     None,
+    Mono,
     Stereo,
     Surround50,
+}
+
+/// Full configuration for [`Bounce::new_spec`].
+pub struct BounceSpec<'a> {
+    pub path: &'a Path,
+    pub range: Range,
+    pub opts: &'a EncodeOptions,
+    pub bus: Option<BusId>,
+    pub normalize: bool,
+    pub fold_mode: BounceFold,
+    pub sample_rate: Option<u32>,
+    pub multi_mono: bool,
+    pub import_after: bool,
+}
+
+struct BounceTarget {
+    final_path: PathBuf,
+    part_path: PathBuf,
+    enc: Option<craft_audio::FileEncoder<Out>>,
 }
 
 pub struct Bounce {
     session: Arc<Session>,
     path: PathBuf,
-    part: PathBuf,
+    targets: Vec<BounceTarget>,
     range: Range,
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
+    mono_sum: bool,
     drop_lfe: bool,
     normalize: bool,
+    target_sr: u32,
+    multi_mono: bool,
+    import_after: bool,
     /// Measuring the peak to normalize to, the first of two passes.
     measuring: bool,
     render: soundcraft_mix::RangeRender,
     block: Vec<Vec<f32>>,
+    mono_scratch: Vec<Vec<f32>>,
     done: usize,
     gain: f32,
     peak: f32,
     meter: soundcraft_dsp::meter::LoudnessMeter,
-    enc: Option<craft_audio::FileEncoder<Out>>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -396,7 +432,7 @@ impl Bounce {
         Self::new_folded(s, path, r, opts, bus, normalize, mode)
     }
 
-    /// Starts a bounce with an explicit [`BounceFold`] (`None`, `Stereo`, or `Surround50`).
+    /// Starts a bounce with an explicit [`BounceFold`] (`None`, `Mono`, `Stereo`, or `Surround50`).
     pub fn new_folded(
         s: Arc<Session>,
         path: &Path,
@@ -406,59 +442,65 @@ impl Bounce {
         normalize: bool,
         fold_mode: BounceFold,
     ) -> Result<Bounce> {
+        Self::new_spec(s, BounceSpec { path, range: r, opts, bus, normalize, fold_mode, sample_rate: None, multi_mono: false, import_after: false })
+    }
+
+    /// Starts a bounce with full options (channel fold-down, sample rate, interleaved/multi-mono, import-after).
+    pub fn new_spec(s: Arc<Session>, spec: BounceSpec<'_>) -> Result<Bounce> {
+        let BounceSpec { path, range: r, opts, bus, normalize, fold_mode, sample_rate, multi_mono, import_after } = spec;
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
         }
-        let (fmt, mut channels, fold) = bounce_layout(&s, bus, fold_mode == BounceFold::Stereo);
+        let mono_sum = fold_mode == BounceFold::Mono;
+        let (mut fmt, mut channels, fold) = bounce_layout(&s, bus, fold_mode == BounceFold::Stereo);
         let drop_lfe = fold_mode == BounceFold::Surround50 && channels >= 6;
-        if drop_lfe {
+        if mono_sum {
+            fmt = ChannelFormat::Mono;
+            channels = 1;
+        } else if drop_lfe {
             channels = 5;
         }
-        let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
-        let part = path.with_file_name(format!("{name}.part"));
-        crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        crate::file_access::check_write(&part).map_err(EngineError::Io)?;
-        // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
-        // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).
-        let mut opts = opts.clone();
-        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start));
-        // The speakers of the format's channels (none for Ambisonics), for the WAV speaker mask.
-        let wide = u16::try_from(channels).unwrap_or(u16::MAX);
-        let mask = if drop_lfe { 0x37 } else { fmt.channel_mask() };
-        let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(mask, wide));
-        let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
-            let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, s.sample_rate.hz(), wide)?;
-            enc.check_room(u64::try_from(r.len()).unwrap_or(0))?;
-            Ok(enc)
-        })()
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&part);
-            EngineError::Io(format!("{}: {err}", path.display()))
-        })?;
+        let target_sr = sample_rate.unwrap_or_else(|| s.sample_rate.hz()).clamp(8_000, 384_000);
+        let out_frames = ((r.len() as f64) * (f64::from(target_sr) / s.sample_rate.as_f64())).round().max(0.0) as u64;
+        let mut base_opts = opts.clone();
+        base_opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start));
+        let targets = open_bounce_targets(path, &base_opts, fmt, channels, drop_lfe, target_sr, out_frames, multi_mono && channels > 1)?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
-        let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
+        let meter = soundcraft_dsp::meter::LoudnessMeter::new(target_sr as f32, channels);
         Ok(Bounce {
             session: s,
             path: path.to_path_buf(),
-            part,
+            targets,
             range: r,
             bus,
             fold,
+            mono_sum,
             drop_lfe,
             normalize,
+            target_sr,
+            multi_mono: multi_mono && channels > 1,
+            import_after,
             measuring: normalize,
             render,
             block: Vec::new(),
+            mono_scratch: vec![Vec::new()],
             done: 0,
             gain: 1.0,
             peak: 0.0,
             meter,
-            enc: Some(enc),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn import_after(&self) -> bool {
+        self.import_after
+    }
+
+    pub fn written_paths(&self) -> Vec<PathBuf> {
+        self.targets.iter().map(|t| t.final_path.clone()).collect()
     }
 
     pub fn range(&self) -> Range {
@@ -478,17 +520,22 @@ impl Bounce {
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
     /// bounce once its file is complete.
     pub fn step(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        let src_sr = self.session.sample_rate.hz();
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    fill(&mut self.block, chunk, n, self.fold, self.drop_lfe, self.gain);
+                    fill(&mut self.block, chunk, n, self.fold, self.drop_lfe, self.mono_sum, self.gain);
                     self.done += n;
+                    let mut out_n = n;
+                    if self.target_sr != src_sr && n > 0 {
+                        let trimmed: Vec<Vec<f32>> = self.block.iter().map(|c| c.iter().take(n).copied().collect()).collect();
+                        self.block = soundcraft_dsp::offline::resample(&trimmed, src_sr, self.target_sr);
+                        out_n = self.block.first().map_or(0, Vec::len);
+                    }
                     self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
-                    if !self.measuring {
-                        self.meter.process(&self.block, n);
-                        if let Some(enc) = &mut self.enc {
-                            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
-                        }
+                    if !self.measuring && out_n > 0 {
+                        self.meter.process(&self.block, out_n);
+                        self.write_targets(out_n)?;
                     }
                 }
                 None if self.measuring => {
@@ -506,6 +553,23 @@ impl Bounce {
         }
     }
 
+    fn write_targets(&mut self, n: usize) -> Result<()> {
+        if self.multi_mono {
+            for (ch, target) in self.targets.iter_mut().enumerate() {
+                if let (Some(enc), Some(src)) = (&mut target.enc, self.block.get(ch)) {
+                    self.mono_scratch[0].clear();
+                    self.mono_scratch[0].extend(src.iter().take(n).copied());
+                    enc.write(&self.mono_scratch, n).map_err(|err| EngineError::Io(format!("{}: {err}", target.final_path.display())))?;
+                }
+            }
+        } else if let Some(target) = self.targets.first_mut()
+            && let Some(enc) = &mut target.enc
+        {
+            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", target.final_path.display())))?;
+        }
+        Ok(())
+    }
+
     /// Renders the whole bounce (see [`Bounce::step`]).
     pub fn run(mut self) -> Result<Bounced> {
         loop {
@@ -516,10 +580,16 @@ impl Bounce {
     }
 
     fn finish(&mut self) -> Result<Bounced> {
-        let bytes = match self.enc.take() {
-            Some(enc) => enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.part, &self.path)?,
-            None => 0,
-        };
+        let mut bytes = 0u64;
+        for target in &mut self.targets {
+            if let Some(enc) = target.enc.take() {
+                bytes = bytes.saturating_add(
+                    enc.finish()
+                        .map_err(|err| EngineError::Io(format!("{}: {err}", target.final_path.display())))?
+                        .complete(&target.part_path, &target.final_path)?,
+                );
+            }
+        }
         Ok(Bounced {
             bytes,
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
@@ -530,11 +600,69 @@ impl Bounce {
 }
 
 impl Drop for Bounce {
-    /// Removes the part file unless the bounce completed (which renamed it).
+    /// Removes unfinished part files unless the bounce completed (which renamed them).
     fn drop(&mut self) {
-        drop(self.enc.take());
-        let _ = std::fs::remove_file(&self.part);
+        for target in &mut self.targets {
+            drop(target.enc.take());
+            let _ = std::fs::remove_file(&target.part_path);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_bounce_targets(
+    path: &Path,
+    base_opts: &EncodeOptions,
+    fmt: ChannelFormat,
+    channels: usize,
+    drop_lfe: bool,
+    target_sr: u32,
+    out_frames: u64,
+    multi_mono: bool,
+) -> Result<Vec<BounceTarget>> {
+    if !multi_mono {
+        let wide = u16::try_from(channels).unwrap_or(u16::MAX);
+        let mask = if drop_lfe { 0x37 } else { fmt.channel_mask() };
+        let opts = base_opts.clone().with_layout(craft_audio::ChannelLayout::from_mask_and_channels(mask, wide));
+        return Ok(vec![open_one_target(path, &opts, target_sr, wide, out_frames)?]);
+    }
+    let stem = path.file_stem().map_or_else(|| "Bounce".to_string(), |s| s.to_string_lossy().into_owned());
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| base_opts.format.extension().to_string());
+    let labels_50 = ["L", "R", "C", "Ls", "Rs"];
+    let mono_opts = base_opts.clone().with_layout(craft_audio::ChannelLayout::from_mask_and_channels(ChannelFormat::Mono.channel_mask(), 1));
+    let mut targets = Vec::with_capacity(channels);
+    for ch in 0..channels {
+        let suffix = if drop_lfe { labels_50.get(ch).copied().unwrap_or("Ch").to_string() } else { fmt.channel_label(ch) };
+        let ch_path = path.with_file_name(format!("{stem}.{suffix}.{ext}"));
+        match open_one_target(&ch_path, &mono_opts, target_sr, 1, out_frames) {
+            Ok(t) => targets.push(t),
+            Err(e) => {
+                for mut prev in targets {
+                    drop(prev.enc.take());
+                    let _ = std::fs::remove_file(&prev.part_path);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn open_one_target(path: &Path, opts: &EncodeOptions, sr: u32, wide: u16, out_frames: u64) -> Result<BounceTarget> {
+    let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
+    let part = path.with_file_name(format!("{name}.part"));
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    crate::file_access::check_write(&part).map_err(EngineError::Io)?;
+    let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
+        let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, sr, wide)?;
+        enc.check_room(out_frames)?;
+        Ok(enc)
+    })()
+    .map_err(|err| {
+        let _ = std::fs::remove_file(&part);
+        EngineError::Io(format!("{}: {err}", path.display()))
+    })?;
+    Ok(BounceTarget { final_path: path.to_path_buf(), part_path: part, enc: Some(enc) })
 }
 
 /// Where a bounce is written: its part file, or memory in the browser, which has no file system.
@@ -619,10 +747,23 @@ fn bounce_layout(s: &Session, bus: Option<BusId>, fold_stereo: bool) -> (Channel
     if fold_stereo && nch > 2 { (ChannelFormat::Stereo, 2, Some(fmt)) } else { (fmt, nch, None) }
 }
 
-/// The first `n` frames of `chunk`, folded down from `fold` when set (or 5.0 without LFE) and scaled by `gain`.
-fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<ChannelFormat>, drop_lfe: bool, gain: f32) {
+/// The first `n` frames of `chunk`, folded down from `fold` when set (or 5.0 without LFE, or summed mono) and scaled by `gain`.
+fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<ChannelFormat>, drop_lfe: bool, mono_sum: bool, gain: f32) {
     let folded = fold.map(|from| soundcraft_mix::fold_down_stereo(from, chunk));
     let src = folded.as_deref().unwrap_or(chunk);
+    if mono_sum {
+        block.resize_with(1, Vec::new);
+        let scale = gain / (src.len().max(1) as f32);
+        let dst = &mut block[0];
+        dst.clear();
+        dst.resize(n, 0.0);
+        for c in src {
+            for (d, &v) in dst.iter_mut().zip(c.iter().take(n)) {
+                *d += v * scale;
+            }
+        }
+        return;
+    }
     if drop_lfe && src.len() >= 6 {
         block.resize_with(5, Vec::new);
         for (dst_idx, &src_idx) in [0usize, 1, 2, 4, 5].iter().enumerate() {

@@ -32,7 +32,17 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     let cmd = if input { "track.input" } else { "track.output" };
     let hint = crate::localization::text(if input { "Search inputs…" } else { "Search outputs…" });
     let search = MenuSearch::show(ui, egui::Id::unique(("route-search", id.0, input)), hint);
-    let busses: Vec<String> = app.engine.session().busses.iter().map(|b| b.name.clone()).collect();
+    let busses: Vec<(String, String)> = app
+        .engine
+        .session()
+        .busses
+        .iter()
+        .map(|b| {
+            let label =
+                if b.format == soundcraft_model::ChannelFormat::Stereo { b.name.clone() } else { format!("{} ({})", b.name, b.format.label()) };
+            (label, b.name.clone())
+        })
+        .collect();
     let main_name = app.engine.session().outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
@@ -43,7 +53,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     }
     if search.typing() {
         let visible: Vec<(&String, &String)> =
-            fixed.iter().map(|(l, v)| (l, v)).chain(busses.iter().map(|b| (b, b))).filter(|(l, _)| search.matches(l)).collect();
+            fixed.iter().map(|(l, v)| (l, v)).chain(busses.iter().map(|(l, v)| (l, v))).filter(|(l, _)| search.matches(l)).collect();
         let picked = search.rows(ui, visible.len(), 420.0, |ui, i, highlighted| visible.get(i).is_some_and(|(l, _)| menu_row(ui, highlighted, l)));
         if let Some((_, value)) = picked.and_then(|i| visible.get(i)) {
             let _ = app.run(cmd, json!({"track": id.0, key: value}));
@@ -59,8 +69,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     }
     ui.separator();
     ui.strong(crate::localization::text("Bus"));
-    if let Some(bus) = search
-        .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
+    if let Some((_, bus)) = search
+        .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|(l, _)| menu_row(ui, highlighted, l)))
         .and_then(|i| busses.get(i))
     {
         let _ = app.run(cmd, json!({"track": id.0, key: bus}));
@@ -68,7 +78,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;
-        while busses.contains(&format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
+        while busses.iter().any(|(_, name)| name == &format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
             n += 1;
         }
         let _ = app.run(cmd, json!({"track": id.0, key: format!("Bus {n}")}));

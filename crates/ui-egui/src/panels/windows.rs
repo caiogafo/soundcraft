@@ -719,122 +719,172 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
 /// Setup › I/O: busses and output paths.
 pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_io_setup;
-    win(ctx, &mut open, "I/O Setup", vec2(420.0, 300.0), |ui| {
-        ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        let busses: Vec<(String, String)> = app.engine.session().busses.iter().map(|b| (b.name.clone(), b.format.label().to_string())).collect();
-        egui::Grid::new("busses").num_columns(3).striped(true).show(ui, |ui| {
-            for (name, fmt) in busses {
-                let key = egui::Id::unique(("bus_name", name.clone()));
-                let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                let r =
-                    crate::widgets::named_text_field(ui.text_edit_singleline(&mut edit), &crate::localized_format!("Bus name: {name}", name = name));
-                ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
-                if r.lost_focus() && edit != name {
-                    let _ = app.run("setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
-                }
-                ui.label(fmt);
-                if ui.small_button(crate::localization::text("Delete")).clicked() {
-                    let _ = app.run("setup.io", json!({"action": "delete_bus", "name": name}));
-                }
-                ui.end_row();
-            }
+    win(ctx, &mut open, "I/O Setup", vec2(500.0, 420.0), |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            io_setup_busses(app, ui);
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            io_setup_outputs(app, ui);
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            io_setup_mapping(app, ui);
         });
-        if ui.button(crate::localization::text("New Bus")).clicked() {
-            let n = app.engine.session().busses.len() + 1;
-            let _ = app.run("mix.new_bus", json!({"name": format!("Bus {n}")}));
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
-        // Main output format: stereo, or a surround format (the mix and master faders follow).
-        let main = app.engine.session().main_format();
-        ui.horizontal(|ui| {
-            let main_label = ui.label(crate::localization::text("Main output"));
-            let format =
-                craft_ui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
-                        if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
-                            let _ = app.run("setup.main_format", json!({"format": f.label()}));
+    });
+    app.ui.show_io_setup = open;
+}
+
+fn io_setup_busses(app: &mut SoundApp, ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
+    let busses: Vec<(String, soundcraft_model::ChannelFormat)> = app.engine.session().busses.iter().map(|b| (b.name.clone(), b.format)).collect();
+    egui::Grid::new("busses").num_columns(4).spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
+        for (name, fmt) in busses {
+            let key = egui::Id::unique(("bus_name", name.clone()));
+            let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
+            let r = crate::widgets::named_text_field(
+                ui.add(egui::TextEdit::singleline(&mut edit).desired_width(150.0)),
+                &crate::localized_format!("Bus name: {name}", name = name),
+            );
+            ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
+            if r.lost_focus() && edit != name {
+                let _ = app.run("setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
+            }
+            craft_ui::ComboBox::from_id_salt(("bus_fmt", name.clone())).height(320.0).selected_text(crate::localization::text(fmt.label())).show_ui(
+                ui,
+                |ui| {
+                    for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| f.channels() <= 16 && !f.is_ambisonic()) {
+                        if ui.selectable_label(f == fmt, crate::localization::text(f.label())).clicked() && f != fmt {
+                            let _ = app.run("setup.io", json!({"action": "format_bus", "name": name, "format": f.label()}));
                         }
                     }
-                });
-            format.response.labelled_by(main_label.id);
-            ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
-        });
-        for o in app.engine.session().outputs.clone() {
-            ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
+                },
+            );
+            ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = fmt.channels())).small());
+            if ui.small_button(crate::localization::text("Delete")).clicked() {
+                let _ = app.run("setup.io", json!({"action": "delete_bus", "name": name}));
+            }
+            ui.end_row();
         }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::localization::text("Output Channel Mapping")).strong());
-        let nch = main.channels().max(2);
-        let mut map = app.ui.audio.output_map.clone();
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            if ui.small_button("SMPTE (L R C LFE Ls Rs)").clicked() {
-                map = soundcraft_playback::AudioConfig::preset_smpte_51();
-                changed = true;
+    });
+    ui.add_space(4.0);
+    let fmt_key = egui::Id::unique("new_bus_format");
+    let default_fmt = app.engine.session().main_format();
+    let mut new_fmt: soundcraft_model::ChannelFormat = ui.ctx().memory(|m| m.data.get_temp(fmt_key)).unwrap_or(default_fmt);
+    ui.horizontal(|ui| {
+        craft_ui::ComboBox::from_id_salt("new_bus_fmt_combo").height(320.0).selected_text(crate::localization::text(new_fmt.label())).show_ui(
+            ui,
+            |ui| {
+                for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| f.channels() <= 16 && !f.is_ambisonic()) {
+                    if ui.selectable_label(f == new_fmt, crate::localization::text(f.label())).clicked() {
+                        new_fmt = f;
+                    }
+                }
+            },
+        );
+        ui.ctx().memory_mut(|m| m.data.insert_temp(fmt_key, new_fmt));
+        if ui.button(crate::localization::text("New Bus")).clicked() {
+            let mut n = app.engine.session().busses.len() + 1;
+            while app.engine.session().bus_by_name(&format!("Bus {n}")).is_some() {
+                n += 1;
             }
-            if ui.small_button("Film (L C R Ls Rs LFE)").clicked() {
-                map = soundcraft_playback::AudioConfig::preset_film_51();
-                changed = true;
-            }
-            if ui.small_button("5.0 (No LFE)").clicked() {
-                map = soundcraft_playback::AudioConfig::preset_50();
-                changed = true;
-            }
-            if !map.is_empty() && ui.small_button(crate::localization::text("Reset")).clicked() {
-                map.clear();
-                changed = true;
-            }
-        });
-        let names = ["L", "R", "C", "LFE", "Ls", "Rs", "Lss", "Rss", "Lrs", "Rrs", "Ltf", "Rtf", "Ltr", "Rtr", "Lw", "Rw"];
-        egui::Grid::new("output_map_grid").num_columns(2).striped(true).show(ui, |ui| {
-            for c in 0..nch {
-                let label = names.get(c).copied().unwrap_or("Ch");
-                ui.label(format!("{label} (ch {})", c + 1));
-                let cur: Option<usize> = if map.is_empty() { Some(c) } else { map.get(c).copied().flatten() };
-                let cur_text = cur.map_or_else(|| "Off".to_string(), |d| format!("Out {}", d + 1));
-                craft_ui::ComboBox::from_id_salt(("out_map", c)).selected_text(cur_text).show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_none(), "Off").clicked() {
-                        if map.len() < nch {
-                            map.resize(nch, None);
-                            for (i, slot) in map.iter_mut().enumerate() {
-                                if *slot == Some(i) || i >= app.ui.audio.output_map.len() {
-                                    *slot = Some(i);
-                                }
-                            }
-                        }
+            let _ = app.run("mix.new_bus", json!({"name": format!("Bus {n}"), "format": new_fmt.label()}));
+        }
+    });
+}
+
+fn io_setup_outputs(app: &mut SoundApp, ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
+    let main = app.engine.session().main_format();
+    ui.horizontal(|ui| {
+        let main_label = ui.label(crate::localization::text("Main output"));
+        let format = craft_ui::ComboBox::from_id_salt("main_output_format")
+            .height(340.0)
+            .selected_text(crate::localization::text(main.label()))
+            .show_ui(ui, |ui| {
+                for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
+                    if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
+                        let _ = app.run("setup.main_format", json!({"format": f.label()}));
+                    }
+                }
+            });
+        format.response.labelled_by(main_label.id);
+        ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
+    });
+    for o in app.engine.session().outputs.clone() {
+        ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
+    }
+}
+
+fn io_setup_mapping(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let main = app.engine.session().main_format();
+    ui.label(egui::RichText::new(crate::localization::text("Output Channel Mapping")).strong());
+    let nch = main.channels().max(2);
+    let mut map = app.ui.audio.output_map.clone();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.small_button("SMPTE (L R C LFE Ls Rs)").clicked() {
+            map = soundcraft_playback::AudioConfig::preset_smpte_51();
+            changed = true;
+        }
+        if ui.small_button("Film (L C R Ls Rs LFE)").clicked() {
+            map = soundcraft_playback::AudioConfig::preset_film_51();
+            changed = true;
+        }
+        if ui.small_button("5.0 (No LFE)").clicked() {
+            map = soundcraft_playback::AudioConfig::preset_50();
+            changed = true;
+        }
+        if !map.is_empty() && ui.small_button(crate::localization::text("Reset")).clicked() {
+            map.clear();
+            changed = true;
+        }
+    });
+    egui::Grid::new("output_map_grid").num_columns(2).striped(true).show(ui, |ui| {
+        for c in 0..nch {
+            let label = main.channel_label(c);
+            ui.label(format!("{label} (ch {})", c + 1));
+            let cur: Option<usize> = if map.is_empty() { Some(c) } else { map.get(c).copied().flatten() };
+            let cur_text = cur.map_or_else(|| "Off".to_string(), |d| format!("Out {}", d + 1));
+            craft_ui::ComboBox::from_id_salt(("out_map", c)).selected_text(cur_text).show_ui(ui, |ui| {
+                if ui.selectable_label(cur.is_none(), "Off").clicked() {
+                    ensure_output_map_len(&mut map, nch, &app.ui.audio.output_map);
+                    if let Some(slot) = map.get_mut(c) {
+                        *slot = None;
+                    }
+                    changed = true;
+                }
+                for d in 0..16 {
+                    if ui.selectable_label(cur == Some(d), format!("Out {}", d + 1)).clicked() {
+                        ensure_output_map_len(&mut map, nch, &app.ui.audio.output_map);
                         if let Some(slot) = map.get_mut(c) {
-                            *slot = None;
+                            *slot = Some(d);
                         }
                         changed = true;
                     }
-                    for d in 0..16 {
-                        if ui.selectable_label(cur == Some(d), format!("Out {}", d + 1)).clicked() {
-                            if map.len() < nch {
-                                let old_len = map.len();
-                                map.resize(nch, None);
-                                for (i, slot) in map.iter_mut().enumerate().skip(old_len) {
-                                    *slot = Some(i);
-                                }
-                            }
-                            if let Some(slot) = map.get_mut(c) {
-                                *slot = Some(d);
-                            }
-                            changed = true;
-                        }
-                    }
-                });
-                ui.end_row();
-            }
-        });
-        if changed {
-            app.ui.audio.output_map = map.clone();
-            if let Some(p) = &app.player {
-                p.set_output_map(map);
-            }
+                }
+            });
+            ui.end_row();
         }
     });
-    app.ui.show_io_setup = open;
+    if changed {
+        app.ui.audio.output_map = map.clone();
+        if let Some(p) = &app.player {
+            p.set_output_map(map);
+        }
+    }
+}
+
+fn ensure_output_map_len(map: &mut Vec<Option<usize>>, nch: usize, existing: &[Option<usize>]) {
+    if map.len() < nch {
+        let old_len = map.len();
+        map.resize(nch, None);
+        for (i, slot) in map.iter_mut().enumerate().skip(old_len) {
+            if *slot == Some(i) || i >= existing.len() {
+                *slot = Some(i);
+            }
+        }
+    }
 }
 
 /// Setup › Keyboard Shortcuts.

@@ -92,6 +92,24 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             *last = at;
             let _ = app.engine.execute("transport.locate", &json!({"at": at}));
         }
+        Some(Gesture::ClipGainPoint { clip, track, rel: from, lock_time }) => {
+            if let Some(t) = s.track(*track)
+                && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
+                && let Some((_, c)) = s.find_clip(*clip)
+                && c.length > 0
+            {
+                let lane = lane_rect(t, rect(*row), tl);
+                let body_min_y = lane.min.y + 1.0;
+                let body_max_y = lane.max.y - 1.0;
+                let h = (body_max_y - body_min_y - 6.0).max(1.0);
+                let frac = ((body_max_y - 3.0 - p.y) / h).clamp(0.0, 1.0);
+                let db = (-36.0 + frac * 72.0).clamp(-36.0, 36.0);
+                let target_rel = if *lock_time { *from } else { snap(&s, at).saturating_sub(c.start).clamp(0, c.length) };
+                let key = format!("cgpt:{}:{}", track.0, clip.0);
+                let _ = app.engine.execute_merged("clip.gain_point", &json!({"clip": clip.0, "from": *from, "rel": target_rel, "db": db}), &key);
+                *from = target_rel;
+            }
+        }
         Some(Gesture::Breakpoint { track, param, at: from, lock_time, target_value }) => {
             if let Some(t) = s.track(*track)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
@@ -354,9 +372,15 @@ fn drop_clips(app: &mut SoundApp, clips: Vec<ClipId>, delta: Samples, from: Trac
 }
 
 fn trim_clip(app: &mut SoundApp, clip: ClipId, to: Samples, start: bool) {
-    if app.ui.trim_tce && app.engine.session().find_clip(clip).is_some_and(|(_, c)| c.is_audio()) {
-        let key = if start { "start" } else { "end" };
-        let _ = app.run("clip.tce_trim", json!({"clip": clip.0, key: to}));
+    if app.ui.trim_tce
+        && let Some((_, c)) = app.engine.session().find_clip(clip)
+        && c.is_audio()
+    {
+        let edge = if start { c.start } else { c.end() };
+        if to != edge {
+            let key = if start { "start" } else { "end" };
+            let _ = app.run("clip.tce_trim", json!({"clip": clip.0, key: to}));
+        }
         return;
     }
     let spot = Spot::trim(app.engine.session(), clip, start, to);

@@ -1,5 +1,40 @@
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
+fn category_label(c: soundcraft_dsp::Category) -> &'static str {
+    match c {
+        soundcraft_dsp::Category::Eq => crate::localization::text("EQ"),
+        soundcraft_dsp::Category::Dynamics => crate::localization::text("Dynamics"),
+        soundcraft_dsp::Category::PitchShift => crate::localization::text("Pitch Shift"),
+        soundcraft_dsp::Category::Reverb => crate::localization::text("Reverb"),
+        soundcraft_dsp::Category::Delay => crate::localization::text("Delay"),
+        soundcraft_dsp::Category::Modulation => crate::localization::text("Modulation"),
+        soundcraft_dsp::Category::Harmonic => crate::localization::text("Harmonic"),
+        soundcraft_dsp::Category::Dither => crate::localization::text("Dither"),
+        soundcraft_dsp::Category::Instrument => crate::localization::text("Instrument"),
+        soundcraft_dsp::Category::Other => crate::localization::text("Other"),
+    }
+}
+
+fn cached_effects_for_category(c: soundcraft_dsp::Category) -> Vec<(String, String)> {
+    let mut ext = Vec::new();
+    for d in soundcraft_clap_host::cached().into_iter().flatten().filter(|d| !d.is_instrument && d.category == c) {
+        let label = if d.vendor.is_empty() { format!("{} (CLAP)", d.name) } else { format!("{} — {} (CLAP)", d.name, d.vendor) };
+        ext.push((d.id, label));
+    }
+    for d in soundcraft_vst3_host::cached().into_iter().flatten().filter(|d| !d.is_instrument && d.category == c) {
+        let label = if d.vendor.is_empty() { format!("{} (VST3)", d.name) } else { format!("{} — {} (VST3)", d.name, d.vendor) };
+        ext.push((d.id, label));
+    }
+    if cfg!(target_os = "macos") {
+        for d in soundcraft_au_host::scan().into_iter().filter(|d| !d.is_instrument && d.category == c) {
+            let label = if d.vendor.is_empty() { format!("{} (AU)", d.name) } else { format!("{} — {} (AU)", d.name, d.vendor) };
+            ext.push((d.id, label));
+        }
+    }
+    ext.sort_by_cached_key(|(_, label)| label.to_lowercase());
+    ext
+}
+
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass and removal and the plugins by category and format.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
@@ -26,11 +61,23 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
         }
     }
     for c in cats {
-        ui.menu_button(format!("{c:?}"), |ui| {
+        ui.menu_button(category_label(c), |ui| {
             for p in soundcraft_dsp::plugins().iter().filter(|p| p.category == c && !p.is_instrument) {
                 if ui.button(p.name).clicked() {
                     pick_insert(app, ui, id, slot, p.id);
                 }
+            }
+            let ext = cached_effects_for_category(c);
+            if !ext.is_empty() {
+                ui.separator();
+                let max_h = (ui.ctx().content_rect().height() - 120.0).max(160.0);
+                egui::ScrollArea::vertical().id_salt(("cat-ext", format!("{c:?}"))).max_height(max_h).show(ui, |ui| {
+                    for (pid, label) in ext {
+                        if ui.button(label).clicked() {
+                            pick_insert(app, ui, id, slot, &pid);
+                        }
+                    }
+                });
             }
         });
     }
@@ -147,12 +194,18 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     }
     if clap.is_none() || vst3.is_none() {
         ui.separator();
+        if soundcraft_clap_host::is_scanning() || soundcraft_vst3_host::is_scanning() {
+            ui.weak(crate::localization::text("Scanning plugins…"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
         ui.horizontal(|ui| {
-            if clap.is_none() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
-                soundcraft_clap_host::scan();
+            if clap.is_none() && !soundcraft_clap_host::is_scanning() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
+                soundcraft_clap_host::start_scan();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
-            if vst3.is_none() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
-                soundcraft_vst3_host::scan();
+            if vst3.is_none() && !soundcraft_vst3_host::is_scanning() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
+                soundcraft_vst3_host::start_scan();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
         });
     }
@@ -255,26 +308,52 @@ struct MenuPlugin {
 }
 
 /// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments; returns the
-/// id picked. Each format is scanned the first time its submenu opens, then cached by its host.
+/// id picked. Each format is scanned asynchronously in the background when its submenu opens so
+/// hovering never blocks the UI thread.
 fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
-    ui.menu_button(crate::localization::text("CLAP"), |ui| {
-        let list = soundcraft_clap_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found") {
-            picked = Some(p);
+    ui.menu_button(crate::localization::text("CLAP"), |ui| match soundcraft_clap_host::cached() {
+        Some(cached) => {
+            let list = cached.into_iter().filter(|d| d.is_instrument == instruments);
+            if let Some(p) = vendor_menus(
+                ui,
+                list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor.trim().to_string() }).collect(),
+                "No CLAP plugins found",
+            ) {
+                picked = Some(p);
+            }
+        }
+        None => {
+            soundcraft_clap_host::start_scan();
+            ui.weak(crate::localization::text("Scanning plugins…"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
     });
-    ui.menu_button(crate::localization::text("VST3"), |ui| {
-        let list = soundcraft_vst3_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found") {
-            picked = Some(p);
+    ui.menu_button(crate::localization::text("VST3"), |ui| match soundcraft_vst3_host::cached() {
+        Some(cached) => {
+            let list = cached.into_iter().filter(|d| d.is_instrument == instruments);
+            if let Some(p) = vendor_menus(
+                ui,
+                list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor.trim().to_string() }).collect(),
+                "No VST3 plugins found",
+            ) {
+                picked = Some(p);
+            }
+        }
+        None => {
+            soundcraft_vst3_host::start_scan();
+            ui.weak(crate::localization::text("Scanning plugins…"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
     });
     if cfg!(target_os = "macos") {
         ui.menu_button(crate::localization::text("Audio Units"), |ui| {
             let list = soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-            if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No Audio Units found")
-            {
+            if let Some(p) = vendor_menus(
+                ui,
+                list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor.trim().to_string() }).collect(),
+                "No Audio Units found",
+            ) {
                 picked = Some(p);
             }
         });
@@ -290,15 +369,19 @@ fn vendor_menus(ui: &mut Ui, mut list: Vec<MenuPlugin>, none: &str) -> Option<St
         return None;
     }
     list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
-    let mut vendors: Vec<&str> = list.iter().map(|p| p.vendor.as_str()).collect();
-    vendors.dedup();
+    let mut vendors: Vec<String> = Vec::new();
+    for p in &list {
+        if !vendors.iter().any(|v| v.eq_ignore_ascii_case(&p.vendor)) {
+            vendors.push(p.vendor.clone());
+        }
+    }
     let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
     let mut picked = None;
     egui::ScrollArea::vertical().id_salt("vendors").max_height(max_h).show(ui, |ui| {
-        for v in vendors {
-            ui.menu_button(if v.is_empty() { crate::localization::text("Unknown vendor") } else { v }, |ui| {
-                egui::ScrollArea::vertical().id_salt("plugins").max_height(max_h).show(ui, |ui| {
-                    for p in list.iter().filter(|p| p.vendor == v) {
+        for v in &vendors {
+            ui.menu_button(if v.is_empty() { crate::localization::text("Unknown vendor") } else { v.as_str() }, |ui| {
+                egui::ScrollArea::vertical().id_salt(("plugins", v.as_str())).max_height(max_h).show(ui, |ui| {
+                    for p in list.iter().filter(|p| p.vendor.eq_ignore_ascii_case(v)) {
                         if ui.button(&p.name).clicked() {
                             picked = Some(p.id.clone());
                         }

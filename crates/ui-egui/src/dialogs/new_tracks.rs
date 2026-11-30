@@ -187,6 +187,7 @@ impl NewTracks {
                         Some(
                             craft_ui::ComboBox::from_id_salt("nt_fmt")
                                 .width(widths.format)
+                                .height(340.0)
                                 .selected_text(crate::localization::text(&row.format))
                                 .show_ui(ui, |ui| {
                                     for f in ChannelFormat::ALL {

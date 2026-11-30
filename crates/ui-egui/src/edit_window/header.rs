@@ -25,7 +25,21 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     voice_row(app, ui, track, head);
     field_row(app, ui, track, head, head_bg);
     let md = app.meters.get(&id).copied().unwrap_or_default();
-    header_meter(ui, Rect::from_min_max(pos2(head.max.x - 8.0, head.min.y + 1.0), pos2(head.max.x, head.max.y - 1.5)), &md, track.channels() >= 2);
+    let format = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
+    let chans = format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS);
+    let meter_w = if chans <= 2 { 8.0 } else { (chans as f32 * 4.0 + 5.0).min(48.0) };
+    let meter_rect = Rect::from_min_max(pos2(head.max.x - meter_w, head.min.y + 1.0), pos2(head.max.x, head.max.y - 1.5));
+    if chans > 2 {
+        let snap = (app.player.is_some() && app.meters_live()).then_some(&app.meter_snapshot);
+        let peaks = snap.and_then(|s| s.tracks.get(&id)).map(|m| m.peaks.as_slice()).unwrap_or(&[]);
+        let lv = crate::mix_window::channel_levels(ui, ("hdr_mc", id.0), peaks, chans);
+        let labels: Vec<String> = (0..chans).map(|channel| format.channel_label(channel)).collect();
+        crate::widgets::multi_meter(ui, meter_rect, &lv, &labels, md.clip);
+    } else if chans == 2 {
+        header_meter(ui, meter_rect, &md, &md.level);
+    } else {
+        header_meter(ui, meter_rect, &md, &md.level[..1]);
+    }
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
@@ -533,7 +547,7 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
 }
 
 /// The header's level meter: black-rimmed bars, dim where unlit, with a clip light on top.
-fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, stereo: bool) {
+fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, levels: &[f32]) {
     let t = Tokens::current();
     let p = ui.painter();
     p.rect_filled(r, 0.0, Color32::BLACK);
@@ -541,22 +555,27 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, stereo: bool) {
     let clip = inner.with_max_y(inner.min.y + 4.0);
     p.rect_filled(clip, 0.0, if md.clip { t.meter_red } else { t.meter_red.gamma_multiply(0.18) });
     let body = inner.with_min_y(clip.max.y + 1.0);
-    let n = if stereo { 2 } else { 1 };
-    let w = (body.width() - (n - 1) as f32) / n as f32;
+    let n = levels.len().max(1);
+    let gap = if n > 4 { 0.5 } else { 1.0 };
+    let w = ((body.width() - (n - 1) as f32 * gap) / n as f32).max(1.0);
     let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
-    for ch in 0..n {
-        let bar = Rect::from_min_size(pos2(body.min.x + ch as f32 * (w + 1.0), body.min.y), vec2(w, body.height()));
+    for (ch, &raw_lv) in levels.iter().enumerate() {
+        let bar = Rect::from_min_size(pos2(body.min.x + ch as f32 * (w + gap), body.min.y), vec2(w, body.height()));
         let y = |f: f32| bar.max.y - bar.height() * f;
-        let lv = level_pos(md.level[ch]);
+        let lv = level_pos(raw_lv);
         for (lo, hi, col) in [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)] {
             p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(hi)..=y(lo)), 0.0, col.gamma_multiply(0.18));
             if lv > lo {
                 p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(lv.min(hi))..=y(lo)), 0.0, col);
             }
         }
-        let hv = level_pos(md.hold[ch]);
-        if hv > 0.01 {
-            p.hline(bar.x_range(), y(hv), Stroke::new(1.0, if hv > red { t.meter_red } else { t.meter_yellow }));
+        if n <= 2
+            && let Some(&h) = md.hold.get(ch)
+        {
+            let hv = level_pos(h);
+            if hv > 0.01 {
+                p.hline(bar.x_range(), y(hv), Stroke::new(1.0, if hv > red { t.meter_red } else { t.meter_yellow }));
+            }
         }
     }
 }
@@ -618,22 +637,30 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, Stroke::new(1.0, t.text));
         ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, t.text);
         crate::mix_window::route_popup(app, &resp.on_hover_text(crate::localization::text("Output")), id, false);
-        if fresp.on_hover_text(crate::localization::text("Show in the Mix window")).clicked() {
-            let _ = app.run("edit.select", json!({"tracks": [id.0]}));
-            let _ = app.run("window.mix", json!({}));
+        if fresp.on_hover_text(crate::localization::text("Track Output")).clicked() {
+            if ui.input(|i| i.modifiers.shift) {
+                let _ = app.run("edit.select", json!({"tracks": [id.0]}));
+                let _ = app.run("window.mix", json!({}));
+            } else {
+                crate::mix_window::toggle_output_window(app, id);
+            }
         }
     }
     if let Some(vr) = row(45.0, 30.0).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
-        let pan = m.pan.first().map_or("-".into(), |p| crate::widgets::pan_text(*p));
+        let is_surround = crate::mix_window::surround_panned(app, track);
+        let pan = if is_surround {
+            let sp = m.surround.unwrap_or_default();
+            format!("{:+.0},{:+.0}", sp.x * 100.0, sp.y * 100.0)
+        } else {
+            m.pan.first().map_or("-".into(), |p| crate::widgets::pan_text(*p))
+        };
         // The readout is black in both themes, so it takes the dark palette's green.
         let ink = Tokens::DARK.counter_text;
-        // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
-        // The Mix window's strip has no stereo pan for a VCA or for a track on a multichannel output (it shows a surround panner), so the pan stays text.
-        // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
-        let pannable = !m.pan.is_empty() && track.kind != TrackKind::Vca && !crate::mix_window::surround_panned(app, track);
+        // The two rows are buttons: a click opens a fader or pan sliders/surround panner, an Alt-click resets.
+        let pannable = track.kind != TrackKind::Vca && (is_surround || !m.pan.is_empty());
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
         let vol_text = crate::widgets::db_text(m.volume_db);
@@ -671,8 +698,13 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         if let Some(resp) = &pan_resp {
             if resp.clicked() && alt {
-                reset_pan(app, track);
-            } else if resp.dragged() {
+                if is_surround {
+                    let _ =
+                        app.engine.execute_merged("mix.surround_pan", &json!({"track": id.0, "x": 0.0, "y": 1.0}), &format!("span-reset:{}", id.0));
+                } else {
+                    reset_pan(app, track);
+                }
+            } else if !is_surround && resp.dragged() {
                 let d = resp.drag_delta();
                 let delta = d.x - d.y;
                 if delta != 0.0 {
@@ -690,7 +722,13 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
         readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
         if let Some(resp) = &pan_resp {
-            readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
+            readout_popup(resp, !alt).show(|ui| {
+                if is_surround {
+                    crate::mix_window::surround_pan_controls(app, ui, track, 132.0);
+                } else {
+                    pan_sliders(app, ui, track);
+                }
+            });
         }
     }
 }

@@ -8,6 +8,7 @@ use clap_sys::ext::params::{CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Most labels read for an enum parameter.
@@ -81,6 +82,47 @@ fn ensure_scanned(r: &mut Registry) -> &Vec<ClapDescriptor> {
 pub fn scan() -> Vec<ClapDescriptor> {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     ensure_scanned(&mut r).clone()
+}
+
+static SCANNING: AtomicBool = AtomicBool::new(false);
+
+struct ScanGuard;
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        SCANNING.store(false, Ordering::Release);
+    }
+}
+
+pub fn is_scanning() -> bool {
+    SCANNING.load(Ordering::Acquire)
+}
+
+/// Starts a background scan if the registry has not scanned yet, without blocking the UI thread.
+pub fn start_scan() {
+    let dirs = {
+        let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        if r.scanned.is_some() {
+            return;
+        }
+        let mut dirs = paths::default_search_paths();
+        dirs.extend(r.extra_dirs.iter().cloned());
+        dirs
+    };
+    if SCANNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(move || {
+        let _guard = ScanGuard;
+        let found = scan_paths(&dirs);
+        let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        if r.scanned.is_none() {
+            r.scanned = Some(found);
+        }
+    });
+    if spawned.is_err() {
+        SCANNING.store(false, Ordering::Release);
+    }
 }
 
 pub fn cached() -> Option<Vec<ClapDescriptor>> {

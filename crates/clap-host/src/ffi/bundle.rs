@@ -145,13 +145,13 @@ impl Bundle {
             }
             out.push(RawDescriptor {
                 id,
-                name,
+                name: name.trim().to_string(),
                 // SAFETY: descriptor string fields are null or NUL-terminated.
-                vendor: unsafe { read_cstr(d.vendor) }.unwrap_or_default(),
+                vendor: unsafe { read_cstr(d.vendor) }.unwrap_or_default().trim().to_string(),
                 // SAFETY: as above.
-                version: unsafe { read_cstr(d.version) }.unwrap_or_default(),
+                version: unsafe { read_cstr(d.version) }.unwrap_or_default().trim().to_string(),
                 // SAFETY: as above.
-                description: unsafe { read_cstr(d.description) }.unwrap_or_default(),
+                description: unsafe { read_cstr(d.description) }.unwrap_or_default().trim().to_string(),
                 features,
             });
         }

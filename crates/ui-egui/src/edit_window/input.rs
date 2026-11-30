@@ -527,6 +527,12 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
             }
         };
         ui.ctx().set_cursor_icon(icon);
+        if eff == Tool::Trim && app.ui.trim_tce {
+            let tp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tce_cursor_badge")));
+            let br = Rect::from_min_size(p + vec2(10.0, -18.0), vec2(26.0, 13.0));
+            tp.rect_filled(br, 3.0, Tokens::current().accent);
+            tp.text(br.center(), egui::Align2::CENTER_CENTER, "TCE", crate::theme::bold(8.5), Color32::BLACK);
+        }
     }
     let fade_corner = fade_corner_at(&inp, &hits);
     let curve_handle = hits.curve_handle;
@@ -540,12 +546,37 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         let c = clip_at(track, sample_at(&s, tl, q.x).max(0)).filter(|_| inp.auto_view.is_none())?;
         clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
-    if resp.hovered() && gain_icon_at(p).is_some() {
+    let gain_line_shown = (s.edit.flag("view.clip.gain_line") || track.view == "clip_gain") && inp.auto_view.is_none() && lane.height() > 14.0;
+    let cg_hit = if gain_line_shown && fade_corner.is_none() && curve_handle.is_none() { clip_gain_line_hit(&s, track, tl, lane, p) } else { None };
+    if resp.hovered() && (gain_icon_at(p).is_some() || cg_hit.is_some()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let selector_press = eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
+    let cg_origin =
+        if gain_line_shown && fade_corner.is_none() && curve_handle.is_none() { clip_gain_line_hit(&s, track, tl, lane, origin) } else { None };
+    let selector_press =
+        eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none() && cg_origin.is_none();
     if selector_press && resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
         place_insertion(app, ui, &s, track.id, at, mods.shift);
+    }
+    if let Some((cid, rel, db, existing)) = cg_origin
+        && !resp.double_clicked()
+        && s.find_clip(cid).is_some_and(|(_, c)| c.source().is_none_or(|src| s.pool.contains(src)))
+    {
+        if resp.drag_started() {
+            if !existing {
+                let _ = app.run("clip.gain_point", json!({"clip": cid.0, "rel": rel, "db": db}));
+            }
+            app.gesture = Some(Gesture::ClipGainPoint { clip: cid, track: track.id, rel, lock_time: mods.shift });
+            return;
+        }
+        if resp.clicked() {
+            if mods.alt && existing {
+                let _ = app.run("clip.gain_point", json!({"clip": cid.0, "rel": rel, "remove": true}));
+            } else if !existing {
+                let _ = app.run("clip.gain_point", json!({"clip": cid.0, "rel": rel, "db": db}));
+            }
+            return;
+        }
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
     let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press };
@@ -597,6 +628,51 @@ pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, fro
     }
 }
 
+fn clip_gain_line_hit(s: &Session, track: &Track, tl: Rect, lane: Rect, q: Pos2) -> Option<(ClipId, Samples, f32, bool)> {
+    let at_q = sample_at(s, tl, q.x).max(0);
+    let c = clip_at(track, at_q).filter(|c| c.is_audio() && !c.edit_locked && c.length > 0)?;
+    let (xs, xe) = (x_of(s, tl, c.start), x_of(s, tl, c.end()));
+    if (q.x - xs).abs() < 6.0 || (q.x - xe).abs() < 6.0 {
+        return None;
+    }
+    let body_min_y = lane.min.y + 1.0;
+    let body_max_y = lane.max.y - 1.0;
+    let h = (body_max_y - body_min_y - 6.0).max(1.0);
+    let gy = |db: f32| body_max_y - 3.0 - ((db.clamp(-36.0, 36.0) + 36.0) / 72.0) * h;
+    for &(o, db) in &c.gain_env {
+        let px = x_of(s, tl, c.start + o);
+        let py = gy(c.gain_db + db);
+        if (q.x - px).hypot(q.y - py) <= 6.5 {
+            return Some((c.id, o, c.gain_db + db, true));
+        }
+    }
+    let rel = (at_q - c.start).clamp(0, c.length);
+    let line_db = c.gain_db + clip_env_at(&c.gain_env, rel);
+    let py = gy(line_db);
+    let tol = if track.view == "clip_gain" { 10.0 } else { 4.5 };
+    if (q.y - py).abs() <= tol {
+        let frac = ((body_max_y - 3.0 - q.y) / h).clamp(0.0, 1.0);
+        let target_db = if track.view == "clip_gain" { (-36.0 + frac * 72.0).clamp(-36.0, 36.0) } else { line_db };
+        return Some((c.id, snap(s, at_q).saturating_sub(c.start).clamp(0, c.length), target_db, false));
+    }
+    None
+}
+
+fn clip_env_at(env: &[(Samples, f32)], rel: Samples) -> f32 {
+    let Some(&(first_o, first_v)) = env.first() else { return 0.0 };
+    if rel <= first_o {
+        return first_v;
+    }
+    for w in env.windows(2) {
+        let [(a_o, a_v), (b_o, b_v)] = [w[0], w[1]];
+        if rel <= b_o {
+            let span = (b_o - a_o).max(1) as f32;
+            return a_v + (b_v - a_v) * ((rel - a_o) as f32 / span);
+        }
+    }
+    env.last().map_or(0.0, |&(_, v)| v)
+}
+
 fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let Some(c) = clip else {
         if ui.button(crate::localization::text("Paste")).clicked() {
@@ -607,6 +683,17 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     // A clip of the edit selection acts on the whole selection (the commands default to it); any other clip acts alone.
     let in_selection = clip_in_selection(app.engine.session(), c);
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
+    if let Some(src) = app.engine.session().find_clip(c).and_then(|(_, cl)| cl.source()).filter(|src| !app.engine.session().pool.contains(*src))
+        && ui.button(crate::localization::text("Load Audio (RAM)")).clicked()
+    {
+        let _ = app.run("session.load_offline", json!({"source": src.0}));
+        ui.close();
+    }
+    let show_cg_line = app.engine.session().edit.flag("view.clip.gain_line");
+    if ui.selectable_label(show_cg_line, crate::localization::text("Clip Gain Line")).clicked() {
+        let _ = app.run("view.clip_gain_line", json!({}));
+        ui.close();
+    }
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),
         ("Edit Lock/Unlock", "clip.edit_lock"),
@@ -614,14 +701,18 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Quantize to Grid", "clip.quantize_to_grid"),
         ("Snap to Next", "edit.snap_next"),
         ("Snap to Previous", "edit.snap_previous"),
+        ("Bypass Clip Gain", "clip.gain_bypass"),
+        ("Clear Clip Gain", "edit.clear_clip_gain"),
         ("Render Clip Gain", "clip.gain_render"),
+        ("Clip Effects", "window.clip_effects"),
         ("Bypass Clip Effects", "clip.effects_bypass"),
         ("Render Clip Effects", "clip.effects_render"),
         ("Bring to Front", "clip.bring_to_front"),
         ("Send to Back", "clip.send_to_back"),
     ] {
-        if ui.button(label).clicked() {
+        if ui.button(crate::localization::text(label)).clicked() {
             let _ = app.run(cmd, target.clone());
+            ui.close();
         }
     }
     ui.separator();

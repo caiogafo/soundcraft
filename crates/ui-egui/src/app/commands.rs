@@ -44,6 +44,18 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                if id == "file.import_video" {
+                    if let Some(err) = v.get("video_error").and_then(Value::as_str) {
+                        self.ui.status = crate::localization::error_text(err);
+                    } else if v.get("video").is_some_and(|x| !x.is_null()) {
+                        self.ui.show_video = true;
+                    }
+                }
+                if id == "session.load_offline"
+                    && let Some(first) = v.get("missing").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)
+                {
+                    self.ui.status = crate::localization::error_text(first);
+                }
                 Ok(v)
             }
             Err(e) => {

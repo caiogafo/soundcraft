@@ -7,6 +7,7 @@ use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Most labels read for a stepped parameter (more steps are shown as a plain range).
@@ -29,7 +30,11 @@ fn registry() -> &'static Mutex<Registry> {
 }
 
 /// Descriptors of every audio module class in one `.vst3`.
+/// Reads static `moduleinfo.json` first so bundles with manifests are listed without loading code.
 pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
+    if let Some(ds) = paths::read_moduleinfo(path) {
+        return Ok(ds);
+    }
     let b = Bundle::load(path)?;
     Ok(b.classes()
         .into_iter()
@@ -85,6 +90,47 @@ fn ensure_scanned(r: &mut Registry) -> &Vec<Vst3Descriptor> {
 pub fn scan() -> Vec<Vst3Descriptor> {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     ensure_scanned(&mut r).clone()
+}
+
+static SCANNING: AtomicBool = AtomicBool::new(false);
+
+struct ScanGuard;
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        SCANNING.store(false, Ordering::Release);
+    }
+}
+
+pub fn is_scanning() -> bool {
+    SCANNING.load(Ordering::Acquire)
+}
+
+/// Starts a background scan if the registry has not scanned yet, without blocking the UI thread.
+pub fn start_scan() {
+    let dirs = {
+        let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        if r.scanned.is_some() {
+            return;
+        }
+        let mut dirs = paths::default_search_paths();
+        dirs.extend(r.extra_dirs.iter().cloned());
+        dirs
+    };
+    if SCANNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("vst3-scan".into()).spawn(move || {
+        let _guard = ScanGuard;
+        let found = scan_paths(&dirs);
+        let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        if r.scanned.is_none() {
+            r.scanned = Some(found);
+        }
+    });
+    if spawned.is_err() {
+        SCANNING.store(false, Ordering::Release);
+    }
 }
 
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
@@ -207,7 +253,7 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
         }
         ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| Vst3Error::NotFound(id.to_string()))?
     };
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid).or_else(|_| b.instantiate(&paths::swap_com_uid(&cid))));
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {

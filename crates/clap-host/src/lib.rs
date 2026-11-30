@@ -93,6 +93,12 @@ mod api {
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
     }
+    pub fn start_scan() {
+        registry::start_scan();
+    }
+    pub fn is_scanning() -> bool {
+        registry::is_scanning()
+    }
     pub fn scan() -> Vec<ClapDescriptor> {
         registry::scan()
     }
@@ -122,6 +128,10 @@ mod api {
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
+    }
+    pub fn start_scan() {}
+    pub fn is_scanning() -> bool {
+        false
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         Vec::new()
@@ -172,6 +182,16 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<ClapDescriptor>> {
     api::cached()
+}
+
+/// Starts a background scan when nothing has been cached yet, returning immediately.
+pub fn start_scan() {
+    api::start_scan();
+}
+
+/// True while a background scan started by [`start_scan`] is running.
+pub fn is_scanning() -> bool {
+    api::is_scanning()
 }
 
 /// The plugins in one `.clap` file or bundle.

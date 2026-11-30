@@ -52,6 +52,11 @@ impl eframe::App for App {
         }
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
+        if self.3.as_ref().is_some_and(|m| m.language() != self.0.ui.language) {
+            self.3 = None;
+            self.3 = native_menu::NativeMenu::new(&self.0, ctx).ok();
+        }
+        #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
             menu.sync(&self.0);
         }
