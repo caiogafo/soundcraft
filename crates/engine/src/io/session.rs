@@ -93,6 +93,7 @@ pub fn load_offline_sources(e: &mut Engine, only: Option<soundcraft_model::Sourc
         .map(PathBuf::from)
         .or_else(|| e.session().folder.as_ref().map(|d| d.join("session.scraft")))
         .unwrap_or_else(|| PathBuf::from("session.scraft"));
+    let fallback_links = e.session().folder.as_ref().map(|d| d.join("session.scraft"));
     let rate = e.session().sample_rate.hz();
     let targets: Vec<(soundcraft_model::SourceId, String)> = e
         .session()
@@ -106,19 +107,37 @@ pub fn load_offline_sources(e: &mut Engine, only: Option<soundcraft_model::Sourc
     let mut files = DecodedFiles::new();
     let mut remaining_budget = available_sample_budget().min(MAX_IMPORT_SAMPLES);
     for (id, raw_path) in targets {
-        let decoded = stored_path(&raw_path, &links).map_err(|why| format!("{raw_path}: {why}")).and_then(|p| {
-            let key = file_key(&p);
-            let already_cached = files.contains_key(&key);
-            let budget = remaining_budget.min(available_sample_budget());
-            let audio = decode_file_with_budget(&mut files, &p, rate, budget)?;
-            if !already_cached {
-                let used = audio.frames().saturating_mul(usize::from(audio.buffer.num_channels()));
-                remaining_budget = remaining_budget.saturating_sub(used);
+        let resolved = stored_path(&raw_path, &links).map_err(|why| format!("{raw_path}: {why}")).map(|p| {
+            if !p.is_file()
+                && let Some(fb) = &fallback_links
+                && let Ok(alt) = stored_path(&raw_path, fb)
+                && alt.is_file()
+            {
+                return alt;
             }
-            Ok(audio)
+            p
         });
+        let decode_one = |budget: usize, files: &mut DecodedFiles| {
+            resolved.as_ref().map_err(Clone::clone).and_then(|p| {
+                let key = file_key(p);
+                let already_cached = files.contains_key(&key);
+                let audio = decode_file_with_budget(files, p, rate, budget)?;
+                Ok((audio, already_cached))
+            })
+        };
+        let budget = remaining_budget.min(available_sample_budget());
+        let mut decoded = decode_one(budget, &mut files);
+        if decoded.is_err() && only.is_some() && evict_disk_backed_sources(e, id, &links, fallback_links.as_deref()) > 0 {
+            let fresh_budget = available_sample_budget().min(MAX_IMPORT_SAMPLES);
+            remaining_budget = fresh_budget;
+            decoded = decode_one(fresh_budget, &mut files);
+        }
         match decoded {
-            Ok(audio) => {
+            Ok((audio, already_cached)) => {
+                if !already_cached {
+                    let used = audio.frames().saturating_mul(usize::from(audio.buffer.num_channels()));
+                    remaining_budget = remaining_budget.saturating_sub(used);
+                }
                 e.session_mut().pool.insert(id, audio);
                 loaded += 1;
             }
@@ -132,6 +151,39 @@ pub fn load_offline_sources(e: &mut Engine, only: Option<soundcraft_model::Sourc
         e.message(format!("missing media: {err}"));
     }
     Ok((loaded, errors))
+}
+
+/// Evict loaded disk-backed audio sources other than `keep_id` (preferring inactive and unselected
+/// tracks first) so an explicit user load has free RAM available. Returns how many were unloaded.
+fn evict_disk_backed_sources(e: &mut Engine, keep_id: soundcraft_model::SourceId, links: &Path, fallback_links: Option<&Path>) -> usize {
+    let s = e.session();
+    let selected_sources: std::collections::HashSet<soundcraft_model::SourceId> = s
+        .tracks
+        .iter()
+        .filter(|t| !t.inactive && s.edit.selected_tracks.contains(&t.id))
+        .flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter()))
+        .filter_map(|c| c.source())
+        .collect();
+    let is_on_disk = |raw: &str| {
+        stored_path(raw, links).is_ok_and(|p| p.is_file()) || fallback_links.is_some_and(|fb| stored_path(raw, fb).is_ok_and(|p| p.is_file()))
+    };
+    let mut to_unload: Vec<soundcraft_model::SourceId> = s
+        .sources
+        .iter()
+        .filter(|src| src.id != keep_id && !selected_sources.contains(&src.id) && s.pool.contains(src.id) && is_on_disk(&src.path))
+        .map(|src| src.id)
+        .collect();
+    if to_unload.is_empty() {
+        to_unload = s.sources.iter().filter(|src| src.id != keep_id && s.pool.contains(src.id) && is_on_disk(&src.path)).map(|src| src.id).collect();
+    }
+    let count = to_unload.len();
+    for id in to_unload {
+        e.session_mut().pool.remove(id);
+    }
+    if count > 0 {
+        e.revision = e.revision.saturating_add(1);
+    }
+    count
 }
 
 /// Unload decoded audio from RAM for sources used only by inactive tracks, provided the file
@@ -319,7 +371,7 @@ pub(super) fn decode_file_with_budget(files: &mut DecodedFiles, p: &Path, rate: 
             .and_then(|(_, buf)| at_rate(buf, rate, budget).map_err(|e| e.message("too large to load")))
             .map(|buf| Arc::new(SourceAudio::new(buf)))
             .map_err(|err| format!("{}: {err}", p.display())),
-        Err(_) => Err(p.display().to_string()),
+        Err(err) => Err(err.to_string()),
     };
     files.insert(key, decoded.clone());
     decoded

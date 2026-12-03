@@ -87,7 +87,12 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 if toolbar_visible(app, "ai") {
                     ai_assistant_button(app, ui);
                 }
-                ui.menu_button("▾", |ui| toolbar_customize_menu(app, ui)).response.on_hover_text(crate::localization::text("Customize Toolbar"));
+                let mr =
+                    ui.menu_button("  ", |ui| toolbar_customize_menu(app, ui)).response.on_hover_text(crate::localization::text("Customize Toolbar"));
+                let mc = mr.rect.center();
+                let mcol = Tokens::current().text;
+                ui.painter().line_segment([egui::pos2(mc.x - 3.5, mc.y - 1.5), egui::pos2(mc.x, mc.y + 2.0)], egui::Stroke::new(1.5, mcol));
+                ui.painter().line_segment([egui::pos2(mc.x, mc.y + 2.0), egui::pos2(mc.x + 3.5, mc.y - 1.5)], egui::Stroke::new(1.5, mcol));
             });
         });
 }

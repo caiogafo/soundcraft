@@ -22,6 +22,7 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 pub mod convert;
+mod external;
 mod movie;
 pub mod synth;
 

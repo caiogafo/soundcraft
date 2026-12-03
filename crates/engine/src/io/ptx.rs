@@ -13,7 +13,6 @@ use soundcraft_time::{SampleRate, Samples};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Arc;
 
 const PTX_MAGIC: &[u8] = b"\x030010111100101011";
 const MAX_ITEMS: usize = 100_000;
@@ -84,8 +83,8 @@ fn probe_relinked_videos(s: &mut Session) {
     let mut durations: HashMap<SourceId, Samples> = HashMap::new();
     for v in &mut s.videos {
         if v.offline.is_none()
-            && let Ok(bytes) = super::read_file(&v.path)
-            && let Ok(movie) = soundcraft_video::Movie::open(Arc::<[u8]>::from(bytes))
+            && super::open_file_read(Path::new(&v.path)).is_ok()
+            && let Ok(movie) = soundcraft_video::Movie::open_path(&v.path)
         {
             let info = movie.info().clone();
             v.width = info.width;

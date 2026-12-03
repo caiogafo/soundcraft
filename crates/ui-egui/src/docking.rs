@@ -2,8 +2,8 @@
 //! Document contents remain owned by their existing view implementations.
 
 use craft_ui::docking::{
-    Action, Column, DockArea, DockCommand, DockError, DockOperation, DockStyle, FloatSpace, Floating, Group, Layout, Location, Node, PanelLimits,
-    Permissions, Placement, Side, Target, UiDock, Zone, ZoneName,
+    Action, Column, DockArea, DockCommand, DockContent, DockError, DockOperation, DockStyle, FloatSpace, Floating, Group, Layout, Location, Node,
+    PanelLimits, Permissions, Placement, Side, Target, UiDock, Zone, ZoneName,
 };
 use craft_ui::layout::{SplitAxis, SplitSize};
 use serde::{Deserialize, Serialize};
@@ -460,14 +460,17 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     let mut style = DockStyle::from_ui(ui);
     style.min_pane = 96.0;
     style.tab_height = MIDI_TAB_HEIGHT;
+    style.column_bar_height = 28.0;
+    style.icon_size = 30.0;
+    style.iconic_width = 46.0;
     style.background = t.panel_bg;
     style.tab_background = t.panel_bg2;
     style.active_background = t.row_selected;
     style.text = t.text;
-    style.inactive_text = t.text_dim;
+    style.inactive_text = t.text;
     style.border = egui::Stroke::new(1.0, t.border);
     style.accent = t.accent;
-    style.font = crate::theme::regular(11.5);
+    style.font = crate::theme::bold(12.5);
     // Free docking: a panel dropped at an empty window edge makes a dock there, and the top
     // and bottom edges take frames (`drop_edges` keeps its default).
     style.new_dock_zones = true;
@@ -477,32 +480,10 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     if edit {
         ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
     }
-    let output = DockArea::new(area(edit)).show_with_limits(
-        ui,
-        &workspace.layout,
-        &style,
-        |panel| crate::localization::text(panel.label()).into(),
-        permissions,
-        panel_limits,
-        |ui, panel| match panel {
-            Panel::Canvas => {
-                ui.painter().rect_filled(ui.max_rect(), 0.0, t.window_bg);
-                if edit {
-                    crate::edit_window::main_area(app, ui);
-                } else {
-                    crate::mix_window::content(app, ui);
-                }
-            }
-            Panel::Tracks => crate::panels::tracks_and_groups(app, ui),
-            Panel::Clips => crate::panels::clip_list(app, ui),
-            Panel::Midi => {
-                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
-                minimum_body(ui, egui::vec2(420.0, 260.0), |ui| crate::midi_editor::show(app, ui));
-            }
-            Panel::Memory => crate::panels::memory_locations(app, ui),
-            Panel::History => crate::panels::undo_history(app, ui),
-        },
-    );
+    let mut content = SoundDockContent { app, edit, window_bg: t.window_bg, columns: Vec::new() };
+    let mut output = DockArea::new(area(edit)).show_content(ui, &workspace.layout, &style, &mut content);
+    let columns = std::mem::take(&mut content.columns);
+    draw_column_toggle_buttons(ui, area(edit), &t, style.column_bar_height, &columns, &mut output.actions);
     let _ = sync(&mut workspace, app, edit);
     publish_visibility(app, &workspace, edit);
     store(app, workspace, edit);
@@ -539,4 +520,121 @@ fn panel_limits(panel: &Panel) -> PanelLimits {
         Panel::History => (egui::vec2(200.0, 160.0), 720.0),
     };
     PanelLimits { min, max: egui::vec2(max_width, 1_000_000.0) }
+}
+
+struct RecordedColumn {
+    panel: Panel,
+    side: Side,
+    iconic: bool,
+    rect: egui::Rect,
+}
+
+struct SoundDockContent<'a> {
+    app: &'a mut crate::SoundApp,
+    edit: bool,
+    window_bg: egui::Color32,
+    columns: Vec<RecordedColumn>,
+}
+
+impl DockContent<Panel> for SoundDockContent<'_> {
+    fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
+        match panel {
+            Panel::Canvas => {
+                ui.painter().rect_filled(ui.max_rect(), 0.0, self.window_bg);
+                if self.edit {
+                    crate::edit_window::main_area(self.app, ui);
+                } else {
+                    crate::mix_window::content(self.app, ui);
+                }
+            }
+            Panel::Tracks => crate::panels::tracks_and_groups(self.app, ui),
+            Panel::Clips => crate::panels::clip_list(self.app, ui),
+            Panel::Midi => {
+                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
+                minimum_body(ui, egui::vec2(420.0, 260.0), |ui| crate::midi_editor::show(self.app, ui));
+            }
+            Panel::Memory => crate::panels::memory_locations(self.app, ui),
+            Panel::History => crate::panels::undo_history(self.app, ui),
+        }
+    }
+
+    fn column_rect(&mut self, _ctx: &egui::Context, column: &Column<Panel>, rect: egui::Rect, side: Side) {
+        if let Some(&panel) = column.groups.first().and_then(|g| g.panels.first()) {
+            self.columns.push(RecordedColumn { panel, side, iconic: column.iconic, rect });
+        }
+    }
+
+    fn logical_label(&self, panel: &Panel) -> String {
+        crate::localization::text(panel.label()).into()
+    }
+
+    fn permissions(&self, panel: &Panel) -> Permissions {
+        permissions(panel)
+    }
+
+    fn limits(&self, panel: &Panel) -> PanelLimits {
+        panel_limits(panel)
+    }
+}
+
+fn draw_column_toggle_buttons(
+    ui: &mut egui::Ui,
+    area_id: egui::Id,
+    t: &crate::theme::Tokens,
+    bar_height: f32,
+    columns: &[RecordedColumn],
+    actions: &mut Vec<Action<Panel>>,
+) {
+    for col in columns {
+        let bar = egui::Rect::from_min_max(col.rect.min, egui::pos2(col.rect.right(), (col.rect.top() + bar_height).min(col.rect.bottom())));
+        if bar.width() < 24.0 || bar.height() < 16.0 {
+            continue;
+        }
+        let btn_w = if col.iconic { (bar.width() - 4.0).max(20.0) } else { 62.0_f32.min(bar.width() - 4.0) };
+        let btn = if col.side == Side::Start {
+            egui::Rect::from_min_max(egui::pos2(bar.left() + 2.0, bar.top() + 2.0), egui::pos2(bar.left() + 2.0 + btn_w, bar.bottom() - 2.0))
+        } else {
+            egui::Rect::from_min_max(egui::pos2(bar.right() - 2.0 - btn_w, bar.top() + 2.0), egui::pos2(bar.right() - 2.0, bar.bottom() - 2.0))
+        };
+        let resp = ui
+            .interact(btn, area_id.with(("sidebar-toggle-btn", col.panel)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(crate::localization::text(col.panel.label()));
+        let hovered = resp.hovered() || resp.has_focus();
+        let bg = if hovered { t.accent.gamma_multiply(0.32) } else { t.button_hi };
+        let border = if hovered { egui::Stroke::new(1.5, t.accent) } else { egui::Stroke::new(1.2, t.edge_light) };
+        let fg = if hovered { egui::Color32::WHITE } else { t.text };
+
+        let painter = ui.painter().with_clip_rect(bar);
+        painter.rect_filled(btn, 4.0, bg);
+        painter.rect_stroke(btn, 4.0, border, egui::StrokeKind::Inside);
+
+        let c = btn.center();
+        let points_left = (col.side == Side::Start) != col.iconic;
+        let dir = if points_left { -1.0_f32 } else { 1.0_f32 };
+
+        // Sidebar frame icon + bold chevron arrow.
+        let icon_rect = egui::Rect::from_center_size(egui::pos2(c.x - 6.0, c.y), egui::vec2(14.0, 11.0));
+        painter.rect_stroke(icon_rect, 2.0, egui::Stroke::new(1.4, fg), egui::StrokeKind::Inside);
+        let split_x = if col.side == Side::Start { icon_rect.left() + 4.5 } else { icon_rect.right() - 4.5 };
+        painter.vline(split_x, (icon_rect.top() + 1.5)..=(icon_rect.bottom() - 1.5), egui::Stroke::new(1.4, fg));
+        if !col.iconic {
+            let strip = if col.side == Side::Start {
+                egui::Rect::from_min_max(icon_rect.min + egui::vec2(1.5, 1.5), egui::pos2(split_x, icon_rect.bottom() - 1.5))
+            } else {
+                egui::Rect::from_min_max(egui::pos2(split_x, icon_rect.top() + 1.5), icon_rect.max - egui::vec2(1.5, 1.5))
+            };
+            painter.rect_filled(strip, 1.0, fg.gamma_multiply(0.45));
+        }
+
+        let ax = c.x + 8.5;
+        let stroke = egui::Stroke::new(2.0, fg);
+        let tip = egui::pos2(ax + dir * 2.5, c.y);
+        painter.line_segment([egui::pos2(ax - dir * 2.5, c.y - 4.2), tip], stroke);
+        painter.line_segment([tip, egui::pos2(ax - dir * 2.5, c.y + 4.2)], stroke);
+
+        if resp.clicked() && !actions.iter().any(|a| matches!(a, Action::SetIconic { panel, .. } if *panel == col.panel)) {
+            actions.push(Action::SetIconic { panel: col.panel, iconic: !col.iconic });
+        }
+    }
 }

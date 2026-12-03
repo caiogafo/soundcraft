@@ -277,6 +277,129 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
     import_video_bytes_with(e, path, bytes, at, true)
 }
 
+/// Stream-import a movie file from disk without loading the full video file into memory, falling
+/// back to `ffmpeg` or macOS `afconvert`/`avconvert` when the container or codec is outside the
+/// built-in pure-Rust decoders.
+pub fn import_video_file(e: &mut Engine, path: &str, at: Samples, with_audio: bool) -> Result<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = read_file(path)?;
+        return import_video_bytes_with(e, path, bytes, at, with_audio);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = open_file_read(Path::new(path))?;
+        let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
+        let movie = soundcraft_video::Movie::open_path(path).map(|m| m.info().clone());
+        let rate = e.session().sample_rate.hz();
+        let audio = if with_audio {
+            let audio_name = format!("{stem} audio.wav");
+            let imported = match decode_import(path, rate) {
+                Ok(d) => place_decoded(e, &audio_name, d, Some(path), None, at),
+                Err(first_err) => match extract_video_audio_wav(e, path, &stem) {
+                    Some(wav_path) => match decode_import(&wav_path, rate) {
+                        Ok(d) => place_decoded(e, &audio_name, d, Some(&wav_path), None, at),
+                        Err(_) => Err(first_err),
+                    },
+                    None => Err(first_err),
+                },
+            };
+            Some(imported)
+        } else {
+            None
+        };
+        finish_video_import(e, path, &stem, movie, audio, at)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_media_tool(name: &str) -> Option<PathBuf> {
+    for candidate in [
+        format!("/opt/homebrew/bin/{name}"),
+        format!("/usr/local/bin/{name}"),
+        format!("/opt/local/bin/{name}"),
+        format!("/usr/bin/{name}"),
+        format!("/bin/{name}"),
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let ok = std::process::Command::new(name)
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then(|| PathBuf::from(name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_video_audio_wav(e: &Engine, video_path: &str, stem: &str) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(video_path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    video_path.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    let key = hasher.finish();
+
+    let out_dir = e
+        .path
+        .as_deref()
+        .and_then(|p| Path::new(p).parent().map(|d| d.join("Audio Files")))
+        .or_else(|| e.session().folder.as_ref().map(|d| d.join("Audio Files")))
+        .filter(|d| crate::file_access::check_write(d).is_ok() && std::fs::create_dir_all(d).is_ok())
+        .unwrap_or_else(|| {
+            let tmp = std::env::temp_dir().join("soundcraft-video-audio");
+            let _ = std::fs::create_dir_all(&tmp);
+            tmp
+        });
+    let safe_stem: String = stem.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
+    let dest = out_dir.join(format!("{safe_stem}-{key:08x}.wav"));
+    if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|m| m.len() > 64) {
+        return dest.to_str().map(str::to_owned);
+    }
+
+    if let Some(ffmpeg) = find_media_tool("ffmpeg") {
+        let ok = std::process::Command::new(ffmpeg)
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(video_path)
+            .args(["-vn", "-acodec", "pcm_s24le"])
+            .arg(&dest)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && dest.is_file() {
+            return dest.to_str().map(str::to_owned);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let afconvert = Path::new("/usr/bin/afconvert");
+        if afconvert.is_file() {
+            let ok = std::process::Command::new(afconvert)
+                .args(["-f", "WAVE", "-d", "LEI24"])
+                .arg(video_path)
+                .arg(&dest)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok && dest.is_file() {
+                return dest.to_str().map(str::to_owned);
+            }
+        }
+    }
+
+    None
+}
+
 /// [`import_video_bytes`] with explicit control over whether the movie's audio stream is imported.
 pub fn import_video_bytes_with(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples, with_audio: bool) -> Result<Value> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
@@ -289,6 +412,17 @@ pub fn import_video_bytes_with(e: &mut Engine, path: &str, bytes: Vec<u8>, at: S
     } else {
         None
     };
+    finish_video_import(e, path, &stem, movie, audio, at)
+}
+
+fn finish_video_import(
+    e: &mut Engine,
+    path: &str,
+    stem: &str,
+    movie: std::result::Result<soundcraft_video::MovieInfo, soundcraft_video::VideoError>,
+    audio: Option<Result<Value>>,
+    at: Samples,
+) -> Result<Value> {
     let info = match (movie, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Some(Ok(a))) => {
@@ -320,7 +454,7 @@ pub fn import_video_bytes_with(e: &mut Engine, path: &str, bytes: Vec<u8>, at: S
     let track = match s.tracks.iter().find(|t| t.kind == TrackKind::Video) {
         Some(t) if !t.clips().iter().any(|c| c.range().overlaps(&range)) => t.id,
         _ => {
-            let id = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some(&stem));
+            let id = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some(stem));
             if let Some(i) = s.track_index(id) {
                 let t = s.tracks.remove(i);
                 s.tracks.insert(0, t);
@@ -329,7 +463,11 @@ pub fn import_video_bytes_with(e: &mut Engine, path: &str, bytes: Vec<u8>, at: S
         }
     };
     let cid = s.new_clip_id();
-    crate::edit::place_clip(s, track, Clip::video(cid, stem.clone(), vid, 0, at, len));
+    crate::edit::place_clip(s, track, Clip::video(cid, stem.to_string(), vid, 0, at, len));
+    if !range.contains(s.edit.selection.start) && !s.edit.selection.overlaps(&range) {
+        s.edit.selection = Range::point(at);
+        s.edit.playhead = at;
+    }
     if !info.decodable {
         e.message(format!("{stem}: {} pictures cannot be shown yet; the Video track shows the clip only", info.codec_detail));
     }

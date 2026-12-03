@@ -99,8 +99,7 @@ fn open_movie(path: &str) -> Result<Movie, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        Movie::open_source(Arc::new(f)).map_err(|e| e.to_string())
+        Movie::open_path(path).map_err(|e| e.to_string())
     }
     #[cfg(target_arch = "wasm32")]
     {

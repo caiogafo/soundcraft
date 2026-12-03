@@ -600,7 +600,7 @@ mod tests {
         e.execute("setup.io", &json!({"action": "rename_bus", "name": "Verb", "new_name": "Hall"})).unwrap();
         assert!(e.session().bus_by_name("Hall").is_some());
         e.execute("setup.io", &json!({"action": "format_bus", "name": "Hall", "format": "5.1"})).unwrap();
-        assert_eq!(e.session().bus_by_name("Hall").unwrap().format, ChannelFormat::Surround5_1);
+        assert_eq!(e.session().bus_by_name("Hall").unwrap().format, ChannelFormat::Surround51);
         e.execute("setup.io", &json!({"action": "delete_bus", "name": "Hall"})).unwrap();
         assert!(
             e.session().tracks.iter().all(|t| t

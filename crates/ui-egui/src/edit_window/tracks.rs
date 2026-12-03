@@ -231,10 +231,11 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         return;
     }
     ui.separator();
+    let is_inactive = app.engine.session().track(id).is_some_and(|t| t.inactive);
     let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
-        ("Make Inactive", "track.make_inactive"),
+        (if is_inactive { "Make Active" } else { "Make Inactive" }, "track.make_inactive"),
         ("Hide", "track.hide"),
         ("Hide and Make Inactive", "track.hide_and_make_inactive"),
         ("Delete", "track.delete"),

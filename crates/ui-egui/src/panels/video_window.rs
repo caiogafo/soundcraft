@@ -35,6 +35,7 @@ fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: O
         Some(crate::localization::text("Video Track Offline").to_string())
     } else {
         match pic {
+            None if !app.engine.session().videos.is_empty() => Some(crate::localization::text("No video at current playhead").to_string()),
             None => None,
             Some((_, Err(why), ..)) => Some(crate::localization::text(why).to_string()),
             Some((k, ..)) => match (app.video.current(*k), app.video.current_error(*k)) {

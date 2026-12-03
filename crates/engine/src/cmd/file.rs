@@ -97,8 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0)
                 };
                 let with_audio = bool_or(p, "import_audio", true);
-                let bytes = crate::io::read_file(&path)?;
-                crate::io::import_video_bytes_with(e, &path, bytes, at, with_audio)
+                crate::io::import_video_file(e, &path, at, with_audio)
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: mono|stereo|5.0, interleaved?: true, import_after?: false}", always, bounce),

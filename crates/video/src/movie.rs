@@ -86,6 +86,7 @@ enum Codec {
     H264 { avcc: Vec<u8> },
     ProRes,
     Jpeg,
+    External(crate::external::ExternalDecoder),
     Unsupported(String),
 }
 
@@ -131,7 +132,8 @@ impl<K: PartialEq + Copy> Lru<K> {
 /// An opened movie: container index plus decoder state and frame caches.
 pub struct Movie {
     src: SharedSource,
-    mp4: Mp4File,
+    mp4: Option<Mp4File>,
+    source_path: Option<std::path::PathBuf>,
     track: usize,
     info: MovieInfo,
     codec: Codec,
@@ -161,9 +163,38 @@ impl Movie {
         Movie::open_source(Arc::new(b))
     }
 
+    /// Open a movie file from disk, streaming from the file handle without loading the whole
+    /// movie into RAM, and falling back to `ffmpeg` or macOS VideoToolbox (`avconvert`) when the
+    /// container or codec is outside the built-in pure-Rust decoders.
+    pub fn open_path(path: impl AsRef<std::path::Path>) -> Result<Movie> {
+        let p = path.as_ref();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bytes = std::fs::read(p).map_err(|e| VideoError::Container(format!("{}: {e}", p.display())))?;
+            return Movie::open(bytes);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let file = std::fs::File::open(p).map_err(|e| VideoError::Container(format!("{}: {e}", p.display())))?;
+            match Movie::open_source_with_path(Arc::new(file), Some(p.to_path_buf())) {
+                Ok(mut movie) => {
+                    if !movie.info.decodable {
+                        movie.activate_runtime_fallback();
+                    }
+                    Ok(movie)
+                }
+                Err(err) => Movie::from_external_file(p).ok_or(err),
+            }
+        }
+    }
+
     /// Open a movie from any random-access source (e.g. a `std::fs::File` on native targets, so
     /// large movies are not read into memory).
     pub fn open_source(src: SharedSource) -> Result<Movie> {
+        Movie::open_source_with_path(src, None)
+    }
+
+    fn open_source_with_path(src: SharedSource, source_path: Option<std::path::PathBuf>) -> Result<Movie> {
         let mp4 = isobmff::open(&*src).map_err(|e| VideoError::Container(e.to_string()))?;
         let track = mp4
             .tracks
@@ -270,7 +301,85 @@ impl Movie {
             has_audio,
             quicktime: mp4.is_quicktime,
         };
-        Ok(Movie { src, mp4, track, info, codec, order, rank, times, h264: None, cache: Lru::new(12), thumbs: Lru::new(256), decoded: 0 })
+        Ok(Movie {
+            src,
+            mp4: Some(mp4),
+            source_path,
+            track,
+            info,
+            codec,
+            order,
+            rank,
+            times,
+            h264: None,
+            cache: Lru::new(12),
+            thumbs: Lru::new(256),
+            decoded: 0,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_external_file(path: &std::path::Path) -> Option<Movie> {
+        const MAX_SYNTH_FRAMES: usize = 2_000_000;
+        if let Some((ext_dec, mut info)) = crate::external::ExternalDecoder::open(path, None) {
+            let n = info.frame_count.clamp(1, MAX_SYNTH_FRAMES);
+            info.frame_count = n;
+            let fps = info.frame_rate.max(1.0);
+            let order: Vec<usize> = (0..n).collect();
+            let rank: Vec<usize> = (0..n).collect();
+            let times: Vec<f64> = (0..n).map(|i| i as f64 / fps).collect();
+            let empty: SharedSource = Arc::new(Arc::<[u8]>::from(&[][..]));
+            return Some(Movie {
+                src: empty,
+                mp4: None,
+                source_path: Some(path.to_path_buf()),
+                track: 0,
+                info,
+                codec: Codec::External(ext_dec),
+                order,
+                rank,
+                times,
+                h264: None,
+                cache: Lru::new(48),
+                thumbs: Lru::new(256),
+                decoded: 0,
+            });
+        }
+        if let Some(proxy_path) = crate::external::macos_avconvert_proxy(path)
+            && let Ok(file) = std::fs::File::open(&proxy_path)
+            && let Ok(proxy_movie) = Movie::open_source_with_path(Arc::new(file), Some(proxy_path))
+            && proxy_movie.info.decodable
+        {
+            return Some(proxy_movie);
+        }
+        None
+    }
+
+    fn activate_runtime_fallback(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(self.codec, Codec::External(_))
+            && let Some(path) = self.source_path.clone()
+        {
+            if let Some((ext_dec, ext_info)) = crate::external::ExternalDecoder::open(&path, Some(&self.info)) {
+                self.codec = Codec::External(ext_dec);
+                self.info = ext_info;
+                self.h264 = None;
+                self.cache.cap = self.cache.cap.max(48);
+                return true;
+            }
+            if let Some(proxy_path) = crate::external::macos_avconvert_proxy(&path)
+                && proxy_path != path
+                && let Ok(file) = std::fs::File::open(&proxy_path)
+                && let Ok(mut proxy_movie) = Movie::open_source_with_path(Arc::new(file), Some(proxy_path))
+                && proxy_movie.info.decodable
+            {
+                proxy_movie.info.width = self.info.width.max(proxy_movie.info.width);
+                proxy_movie.info.height = self.info.height.max(proxy_movie.info.height);
+                *self = proxy_movie;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn info(&self) -> &MovieInfo {
@@ -318,16 +427,39 @@ impl Movie {
         if let Some(f) = self.cache.get(index) {
             return Ok(f);
         }
-        let f = match &self.codec {
-            Codec::Unsupported(why) => return Err(VideoError::Unsupported(why.clone())),
+        let native_res = match &self.codec {
+            Codec::External(ext) => {
+                let burst = ext.decode_burst(index, &self.times)?;
+                let mut target_frame: Option<Arc<Frame>> = None;
+                for (idx, frm) in burst {
+                    let arc = Arc::new(frm);
+                    if idx == index || target_frame.is_none() {
+                        target_frame = Some(Arc::clone(&arc));
+                    }
+                    self.cache.put(idx, arc);
+                    self.decoded += 1;
+                }
+                return target_frame.ok_or_else(|| VideoError::Decode("no picture decoded".into()));
+            }
+            Codec::Unsupported(why) => Err(VideoError::Unsupported(why.clone())),
             Codec::ProRes | Codec::Jpeg => {
                 let s = self.order.get(index).copied().ok_or(VideoError::OutOfRange)?;
-                Arc::new(self.decode_intra(s, index)?)
+                self.decode_intra(s, index).map(Arc::new)
             }
-            Codec::H264 { .. } => self.decode_h264(index)?,
+            Codec::H264 { .. } => self.decode_h264(index),
         };
-        self.cache.put(index, Arc::clone(&f));
-        Ok(f)
+        match native_res {
+            Ok(f) => {
+                self.cache.put(index, Arc::clone(&f));
+                Ok(f)
+            }
+            Err(err) => {
+                if self.activate_runtime_fallback() {
+                    return self.frame(index);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// A small picture for the timeline at `secs`, at most `max_h` pixels high. For long-GOP
@@ -338,7 +470,7 @@ impl Movie {
         let key = match self.codec {
             Codec::H264 { .. } => {
                 let s = self.order.get(i).copied().ok_or(VideoError::OutOfRange)?;
-                let k = self.mp4.tracks.get(self.track).map_or(0, |t| t.sync_sample_before(s));
+                let k = self.mp4.as_ref().and_then(|m| m.tracks.get(self.track)).map_or(0, |t| t.sync_sample_before(s));
                 self.rank.get(k).copied().unwrap_or(i)
             }
             _ => i,
@@ -346,20 +478,36 @@ impl Movie {
         if let Some(f) = self.thumbs.get((key, max_h)) {
             return Ok(f);
         }
-        let full = if let Some(f) = self.cache.get(key) {
-            f
+        if let Codec::External(ext) = &self.codec {
+            let t_secs = self.times.get(key).copied().unwrap_or(secs);
+            let t = Arc::new(ext.decode_thumbnail(t_secs, key, max_h)?);
+            self.decoded += 1;
+            self.thumbs.put((key, max_h), Arc::clone(&t));
+            return Ok(t);
+        }
+        let full_res = if let Some(f) = self.cache.get(key) {
+            Ok(f)
         } else {
             match &self.codec {
-                Codec::Unsupported(why) => return Err(VideoError::Unsupported(why.clone())),
+                Codec::Unsupported(why) => Err(VideoError::Unsupported(why.clone())),
                 Codec::H264 { avcc } => {
                     let avcc = avcc.clone();
                     let s = self.order.get(key).copied().ok_or(VideoError::OutOfRange)?;
-                    Arc::new(self.decode_h264_single(&avcc, s, key)?)
+                    self.decode_h264_single(&avcc, s, key).map(Arc::new)
                 }
                 _ => {
                     let s = self.order.get(key).copied().ok_or(VideoError::OutOfRange)?;
-                    Arc::new(self.decode_intra(s, key)?)
+                    self.decode_intra(s, key).map(Arc::new)
                 }
+            }
+        };
+        let full = match full_res {
+            Ok(f) => f,
+            Err(err) => {
+                if self.activate_runtime_fallback() {
+                    return self.thumbnail_at(secs, max_h);
+                }
+                return Err(err);
             }
         };
         let w = (f64::from(max_h) * self.info.display_aspect()).round().clamp(1.0, 4096.0) as u32;
@@ -382,16 +530,17 @@ impl Movie {
 
     /// Size the sample table declares for `sample` (0 when there is none).
     fn declared_size(&self, sample: usize) -> usize {
-        self.mp4.tracks.get(self.track).and_then(|t| t.samples.get(sample)).map_or(0, |s| s.size as usize)
+        self.mp4.as_ref().and_then(|m| m.tracks.get(self.track)).and_then(|t| t.samples.get(sample)).map_or(0, |s| s.size as usize)
     }
 
     fn read(&self, sample: usize) -> Result<Vec<u8>> {
-        let t = self.mp4.tracks.get(self.track).ok_or(VideoError::NoVideoTrack)?;
+        let mp4 = self.mp4.as_ref().ok_or(VideoError::NoVideoTrack)?;
+        let t = mp4.tracks.get(self.track).ok_or(VideoError::NoVideoTrack)?;
         let size = t.samples.get(sample).map_or(0, |s| s.size);
         if size > 256 << 20 {
             return Err(VideoError::Decode("sample larger than 256 MiB".into()));
         }
-        self.mp4.read_sample(&*self.src, self.track, sample).map_err(|e| VideoError::Container(e.to_string()))
+        mp4.read_sample(&*self.src, self.track, sample).map_err(|e| VideoError::Container(e.to_string()))
     }
 
     fn decode_intra(&mut self, sample: usize, index: usize) -> Result<Frame> {
@@ -473,7 +622,7 @@ impl Movie {
     fn decode_h264(&mut self, index: usize) -> Result<Arc<Frame>> {
         let Codec::H264 { avcc } = &self.codec else { return Err(VideoError::Unsupported("not H.264".into())) };
         let target = self.order.get(index).copied().ok_or(VideoError::OutOfRange)?;
-        let key = self.mp4.tracks.get(self.track).map_or(0, |t| t.sync_sample_before(target));
+        let key = self.mp4.as_ref().and_then(|m| m.tracks.get(self.track)).map_or(0, |t| t.sync_sample_before(target));
         let resume = self
             .h264
             .as_ref()
