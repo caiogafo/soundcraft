@@ -82,6 +82,26 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
     let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
     painter.rect_filled(lane, 0.0, lane_bg);
+    if track.kind == TrackKind::Audio && track.channels() >= 2 && lane.height() >= 32.0 {
+        let nch = track.channels();
+        let sub_h = lane.height() / nch as f32;
+        for c in 1..nch {
+            let cy = lane.min.y + c as f32 * sub_h;
+            painter.hline(lane.x_range(), cy, Stroke::new(1.0, t.border.gamma_multiply(0.45)));
+        }
+        if nch > 2 && sub_h >= 11.0 {
+            for c in 0..nch {
+                let cy = lane.min.y + (c as f32 + 0.5) * sub_h;
+                painter.text(
+                    pos2(lane.min.x + 4.0, cy),
+                    Align2::LEFT_CENTER,
+                    track.format.channel_label(c),
+                    regular(8.5),
+                    t.text_dim.gamma_multiply(0.75),
+                );
+            }
+        }
+    }
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
     if !s.edit.grid_lines {
@@ -205,10 +225,17 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
 
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let tid = id.0;
+    if ui.button(crate::localization::text("New...")).clicked() {
+        let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+        ui.close();
+        return;
+    }
+    ui.separator();
+    let is_inactive = app.engine.session().track(id).is_some_and(|t| t.inactive);
     let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
-        ("Make Inactive", "track.make_inactive"),
+        (if is_inactive { "Make Active" } else { "Make Inactive" }, "track.make_inactive"),
         ("Hide", "track.hide"),
         ("Hide and Make Inactive", "track.hide_and_make_inactive"),
         ("Delete", "track.delete"),
@@ -223,7 +250,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
     };
     for (label, cmd) in items {
-        if ui.button(label).clicked() {
+        if ui.button(crate::localization::text(label)).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -272,8 +299,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
     });
     ui.menu_button(crate::localization::text("Change Track Width"), |ui| {
-        for format in ["Mono", "Stereo", "LCR", "Quad", "LCRS", "5.1", "7.1", "7.1.2"] {
-            if ui.button(format).clicked() {
+        for format in ["Mono", "Stereo", "LCR", "Quad", "LCRS", "5.0", "5.1", "7.1", "7.1.2", "7.1.4"] {
+            if ui.button(crate::localization::text(format)).clicked() {
                 let _ = app.run("track.change_width", json!({"tracks": selection, "format": format}));
             }
         }

@@ -113,7 +113,9 @@ fn export_definition(e: &mut Engine, p: &Value) -> Result<Value> {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_else(|| e.session().edit.selected_sources.iter().copied().collect());
     let s = e.session();
-    let mut text = String::from("kind\tid\tname\ttrack\tstart_samples\tlength_samples\tsource\tsource_offset_samples\ttime_reference_samples\tuser_time_reference_samples\n");
+    let mut text = String::from(
+        "kind\tid\tname\ttrack\tstart_samples\tlength_samples\tsource\tsource_offset_samples\ttime_reference_samples\tuser_time_reference_samples\n",
+    );
     let mut rows = 0usize;
     for id in sources {
         if let Some(src) = s.source(id) {
@@ -133,7 +135,8 @@ fn export_definition(e: &mut Engine, p: &Value) -> Result<Value> {
             ClipContent::Midi { .. } => (String::new(), 0, 0),
         };
         let track_name = s.track(track).map_or_else(String::new, |t| definition_field(&t.name));
-        let user_stamp = s.edit.values.get(&format!("clip.user_time_reference.{}", id.0)).copied().map_or_else(String::new, |value| value.round().to_string());
+        let user_stamp =
+            s.edit.values.get(&format!("clip.user_time_reference.{}", id.0)).copied().map_or_else(String::new, |value| value.round().to_string());
         writeln!(
             text,
             "clip\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",

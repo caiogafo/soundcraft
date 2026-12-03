@@ -368,3 +368,40 @@ fn grey_mjpeg_packets_decode_through_the_shared_decoder() {
     assert_eq!(rgba.len(), 16 * 8 * 4);
     assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2] && p[0].abs_diff(90) <= 2 && p[3] == 255));
 }
+
+#[test]
+fn open_path_decodes_unsupported_mov_codec_and_mkv_container_via_fallback() {
+    let Some(base_dir) = ffmpeg_dir() else { return };
+    let dir = base_dir.join("fallback");
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mov_path = dir.join("unsupported_codec.mov");
+    let ok_mov = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=1", "-c:v", "mpeg4"])
+        .arg(&mov_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok_mov {
+        let mut m = Movie::open_path(&mov_path).unwrap();
+        assert!(m.info().decodable, "fallback should mark MPEG-4 .mov decodable");
+        let f0 = m.frame_at(0.0).unwrap();
+        assert_eq!((f0.width, f0.height, f0.rgba.len()), (160, 96, 160 * 96 * 4));
+        let thumb = m.thumbnail_at(0.5, 48).unwrap();
+        assert!(thumb.height <= 48 && !thumb.rgba.is_empty());
+    }
+
+    let mkv_path = dir.join("container_test.mkv");
+    let ok_mkv = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=1", "-c:v", "mpeg4"])
+        .arg(&mkv_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok_mkv {
+        let mut m = Movie::open_path(&mkv_path).unwrap();
+        assert!(m.info().decodable, "fallback should open .mkv container");
+        let f = m.frame_at(0.25).unwrap();
+        assert_eq!((f.width, f.height, f.rgba.len()), (160, 96, 160 * 96 * 4));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -85,16 +85,22 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video...",
             ["File", "Import"],
             Some("Cmd+Alt+Shift+I"),
-            "{path, at?} — adds a Video track clip for the movie's picture (H.264, ProRes, Motion JPEG) and imports its audio onto a new track",
+            "{path, at?, timecode?, import_audio?: true} — adds a Video track clip for the movie's picture (H.264, ProRes, Motion JPEG) and optionally imports its audio onto a new track",
             always,
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.import_video", "`path` required"))?.to_string();
-                let at = position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0);
-                let bytes = crate::io::read_file(&path)?;
-                crate::io::import_video_bytes(e, &path, bytes, at)
+                let at = if let Some(tc_str) = str_param(p, "timecode") {
+                    let tc = soundcraft_time::Timecode::parse(tc_str).map_err(|err| bad("file.import_video", err.to_string()))?;
+                    let s = e.session();
+                    tc.to_samples(s.frame_rate, s.sample_rate).saturating_sub(s.timecode_start).max(0)
+                } else {
+                    position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0)
+                };
+                let with_audio = bool_or(p, "import_audio", true);
+                crate::io::import_video_file(e, &path, at, with_audio)
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo|5.0}", always, bounce),
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: mono|stereo|5.0, interleaved?: true, import_after?: false}", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo|5.0}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = range_param(e, "file.bounce_stems", p)?;
@@ -296,22 +302,31 @@ fn bounce_bus(e: &Engine, p: &Value) -> Result<Option<soundcraft_model::BusId>> 
     e.session().bus_by_name(name).map(|b| Some(b.id)).ok_or_else(|| bad("file.bounce_mix", format!("unknown bus `{name}`")))
 }
 
-/// `fold_down: "stereo"` bounces an ITU stereo fold-down; `"5.0"` drops the LFE channel from 5.1.
+/// `fold_down: "mono"` sums to mono; `"stereo"` bounces an ITU stereo fold-down; `"5.0"` drops LFE.
 fn fold_down_param(p: &Value, id: &str) -> Result<crate::io::BounceFold> {
     match str_param(p, "fold_down").map(str::trim) {
         None | Some("") | Some("none") => Ok(crate::io::BounceFold::None),
+        Some(f) if f.eq_ignore_ascii_case("mono") => Ok(crate::io::BounceFold::Mono),
         Some(f) if f.eq_ignore_ascii_case("stereo") => Ok(crate::io::BounceFold::Stereo),
         Some("5.0") => Ok(crate::io::BounceFold::Surround50),
-        Some(f) => Err(bad(id, format!("unknown fold_down `{f}` (use \"stereo\" or \"5.0\")"))),
+        Some(f) => Err(bad(id, format!("unknown fold_down `{f}` (use \"mono\", \"stereo\" or \"5.0\")"))),
     }
 }
 
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
     let (path, seconds) = (job.path().to_string_lossy().into_owned(), e.session().sample_rate.seconds(job.range().len()));
+    let import_after = job.import_after();
+    let written = job.written_paths();
+    let at = job.range().start.max(0);
     let done = job.run()?;
+    let path_strs: Vec<String> = written.iter().map(|w| w.to_string_lossy().into_owned()).collect();
+    if import_after && !path_strs.is_empty() {
+        let _ = import_audio(e, &json!({"paths": path_strs, "at": at}));
+    }
     Ok(json!({
         "path": path,
+        "paths": path_strs,
         "bytes": done.bytes,
         "seconds": seconds,
         "peak_db": done.peak_db,
@@ -338,9 +353,25 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     };
     let opts = craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true));
     let normalize = bool_or(p, "normalize", false);
-    let fold = fold_down_param(p, "file.bounce_mix")?;
+    let fold_mode = fold_down_param(p, "file.bounce_mix")?;
     let bus = bounce_bus(e, p)?;
-    crate::io::Bounce::new_folded(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)
+    let sample_rate = p.get("sample_rate").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    let multi_mono = !bool_or(p, "interleaved", true) || bool_or(p, "multi_mono", false);
+    let import_after = bool_or(p, "import_after", false);
+    crate::io::Bounce::new_spec(
+        e.session_arc(),
+        crate::io::BounceSpec {
+            path: std::path::Path::new(&path),
+            range: r,
+            opts: &opts,
+            bus,
+            normalize,
+            fold_mode,
+            sample_rate,
+            multi_mono,
+            import_after,
+        },
+    )
 }
 
 /// Write the score of the chosen MIDI tracks as MusicXML (or SVG when `svg`).

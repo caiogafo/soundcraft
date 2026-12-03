@@ -93,6 +93,7 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     ai_window::ai_window(app, ctx);
     plugin_windows(app, ctx);
     crate::mix_window::send_window(app, ctx);
+    crate::mix_window::output_windows(app, ctx);
     about(app, ctx);
     session_info(app, ctx);
 }

@@ -783,16 +783,16 @@ mod dirty_tests {
     #[test]
     fn selecting_locating_and_zooming_leave_the_session_clean() {
         let mut e = crate::demo::demo_engine();
-        for (id, p) in [
-            ("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 48_000})),
-            ("edit.select_none", json!({})),
-            ("transport.locate", json!({"at": 96_000})),
-            ("view.zoom_in", json!({})),
-            ("view.scroll", json!({"to": 48_000})),
-        ] {
+        for (id, p) in [("view.zoom_in", json!({})), ("view.scroll", json!({"to": 48_000}))] {
             e.execute(id, &p).unwrap();
             assert!(!e.is_dirty(), "{id}");
         }
+        e.execute("edit.select", &json!({"tracks": ["Kick"], "start": 24_000})).unwrap();
+        assert!(e.is_dirty(), "moving edit cursor marks session dirty");
+        e.mark_clean();
+        e.execute("transport.locate", &json!({"at": 96_000})).unwrap();
+        assert!(e.is_dirty(), "moving playhead marks session dirty");
+        e.mark_clean();
         e.execute("mix.mute", &json!({"track": "Kick"})).unwrap();
         assert!(e.is_dirty());
         e.undo();
@@ -821,8 +821,7 @@ mod dirty_tests {
         assert!(e.is_dirty());
         e.mark_clean();
         assert!(!e.is_dirty());
-        e.execute("edit.select", &json!({"tracks": [track.0], "start": 100, "end": 200})).unwrap();
-        e.execute("transport.locate", &json!({"at": 300})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [track.0]})).unwrap();
         e.execute("view.zoom_in", &json!({})).unwrap();
         assert!(!e.is_dirty());
         assert!(e.undo());

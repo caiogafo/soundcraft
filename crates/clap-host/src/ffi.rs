@@ -97,6 +97,11 @@ fn read_name(buf: &[c_char]) -> String {
 
 // ---- host window for embedded editors ------------------------------------------------------
 
+/// The macOS host window for embedded editors (`NSWindow` / `NSView`).
+#[cfg(target_os = "macos")]
+#[path = "ffi/hostwin/macos.rs"]
+mod hostwin;
+
 /// The Windows host window for embedded editors: a top-level window owned by the app's active
 /// window (no taskbar button) whose client area is the plugin's parent `HWND`. Closing it only
 /// hides it; the editor link notices in `idle`, destroys the plugin's GUI, then the window.
@@ -106,7 +111,7 @@ fn read_name(buf: &[c_char]) -> String {
 mod hostwin;
 
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
 

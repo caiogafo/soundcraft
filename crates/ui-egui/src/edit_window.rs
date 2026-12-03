@@ -192,6 +192,12 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         } else if resp.clicked() {
             let _ = app.run("edit.select_none", json!({}));
         }
+        resp.context_menu(|ui| {
+            if ui.button(crate::localization::text("New...")).clicked() {
+                let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+                ui.close();
+            }
+        });
     }
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
     let _ = header;

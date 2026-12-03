@@ -119,6 +119,12 @@ mod api {
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
     }
+    pub fn start_scan() {
+        registry::start_scan();
+    }
+    pub fn is_scanning() -> bool {
+        registry::is_scanning()
+    }
     pub fn scan() -> Vec<Vst3Descriptor> {
         registry::scan()
     }
@@ -151,6 +157,10 @@ mod api {
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
+    }
+    pub fn start_scan() {}
+    pub fn is_scanning() -> bool {
+        false
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
         Vec::new()
@@ -202,6 +212,16 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
+}
+
+/// Starts a background scan when nothing has been cached yet, returning immediately.
+pub fn start_scan() {
+    api::start_scan();
+}
+
+/// True while a background scan started by [`start_scan`] is running.
+pub fn is_scanning() -> bool {
+    api::is_scanning()
 }
 
 /// Shuts plugin hosting down: runs the module exit of every loaded binary that has no live

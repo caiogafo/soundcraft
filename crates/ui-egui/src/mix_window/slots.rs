@@ -32,6 +32,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
     Dot,
+    Selector,
     Letter(char),
     Arrow,
 }
@@ -46,6 +47,10 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     match mark {
         Mark::Dot => {
             p.circle_filled(at, 2.0, color);
+        }
+        Mark::Selector => {
+            let c = pos2(r.min.x + 5.2, r.center().y + 0.5);
+            p.add(egui::Shape::convex_polygon(vec![c + vec2(-2.6, -1.8), c + vec2(2.6, -1.8), c + vec2(0.0, 2.2)], color, Stroke::NONE));
         }
         Mark::Letter(l) => {
             p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, l, bold(NAME_SIZE), color);
@@ -115,14 +120,20 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         Some(i) => {
             let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
             let color = if info.is_some() { t.text } else { t.text_dim };
-            used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
+            let mark = if r.width() >= COMPACT_SLOT { Mark::Selector } else { Mark::Dot };
+            used_slot(ui.painter(), r, faces, mark, name, color, None);
         }
     }
+    let mut open_selector_menu = false;
     if resp.clicked() && ins.is_some() {
         let mac = ui.ctx().os().is_mac();
         let mods = ui.input(|i| i.modifiers);
         let bypass_scope = (mac && mods.ctrl) || (!mac && mods.command);
-        if bypass_scope {
+        let clicked_selector =
+            !bypass_scope && !mods.alt && r.width() >= COMPACT_SLOT && resp.interact_pointer_pos().is_some_and(|p| p.x <= r.min.x + 11.0);
+        if clicked_selector {
+            open_selector_menu = true;
+        } else if bypass_scope {
             let tracks: Vec<u64> = if mods.alt { app.engine.session().tracks.iter().map(|t| t.id.0).collect() } else { vec![id.0] };
             for track_id in tracks {
                 let slots = app.engine.session().track(soundcraft_model::TrackId(track_id)).map_or(0, |t| t.mixer.inserts.len());
@@ -165,7 +176,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let cmd = if ui.ctx().os().is_mac() { "Control" } else { "Start" };
     let tip = format!("{name}: click to open · {cmd}-click to bypass from here · Option/Alt-click for all tracks · right-click to change");
     let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
-    let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
+    let popup = if ins.is_none() {
+        egui::Popup::menu(&menu_resp)
+    } else if open_selector_menu {
+        egui::Popup::from_response(&menu_resp).open_memory(Some(egui::SetOpenCommand::Toggle))
+    } else {
+        egui::Popup::context_menu(&menu_resp)
+    };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
 }

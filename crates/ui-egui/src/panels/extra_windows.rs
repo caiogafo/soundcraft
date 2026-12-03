@@ -114,7 +114,19 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(380.0, 440.0))
         .resizable(true)
         .show(ctx, |ui| {
-            ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::localization::text("Main output")).font(regular(11.0)).color(t.text));
+                craft_ui::ComboBox::from_id_salt("renderer_main_format").height(320.0).selected_text(crate::localization::text(fmt.label())).show_ui(
+                    ui,
+                    |ui| {
+                        for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
+                            if ui.selectable_label(f == fmt, crate::localization::text(f.label())).clicked() && f != fmt {
+                                let _ = app.run("setup.main_format", json!({"format": f.label()}));
+                            }
+                        }
+                    },
+                );
+            });
             let side = ui.available_width().min(360.0);
             let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
             let p = ui.painter_at(r);

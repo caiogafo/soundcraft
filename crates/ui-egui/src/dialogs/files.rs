@@ -66,8 +66,8 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
     } else if is_video {
-        let at = app.engine.session().edit.selection.start;
-        app.run("file.import_video", json!({"path": p, "at": at}))
+        app.dialogs.open_import_video(&app.engine, p.to_string());
+        Ok(Value::Null)
     } else {
         let at = app.engine.session().edit.selection.start;
         crate::import::start(app, json!({"path": p, "at": at}));

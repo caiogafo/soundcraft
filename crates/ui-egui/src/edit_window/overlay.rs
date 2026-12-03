@@ -142,7 +142,17 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. })) {
+    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. } | Gesture::ClipGainPoint { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if matches!(app.gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        if app.ui.trim_tce
+            && let Some(p) = ui.ctx().pointer_latest_pos()
+        {
+            let tp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tce_cursor_badge")));
+            let br = Rect::from_min_size(p + egui::vec2(10.0, -18.0), egui::vec2(26.0, 13.0));
+            tp.rect_filled(br, 3.0, t.accent);
+            tp.text(br.center(), egui::Align2::CENTER_CENTER, "TCE", crate::theme::bold(8.5), Color32::BLACK);
+        }
     }
 }

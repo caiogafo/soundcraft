@@ -17,6 +17,7 @@ pub struct NativeMenu {
     menu: Menu,
     entries: Vec<Entry>,
     events: Receiver<MenuEvent>,
+    language: soundcraft_ui_egui::localization::Language,
     /// When `sync` last walked the entries; see `SYNC_EVERY`.
     last_sync: Option<std::time::Instant>,
 }
@@ -26,25 +27,31 @@ pub struct NativeMenu {
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl NativeMenu {
+    pub fn language(&self) -> soundcraft_ui_egui::localization::Language {
+        self.language
+    }
+
     /// Called on the UI thread after eframe has created NSApplication.
     pub fn new(app: &SoundApp, ctx: &egui::Context) -> muda::Result<Self> {
+        let _lang_scope = soundcraft_ui_egui::localization::enter(app.ui.language);
+        let lang = app.ui.language;
         let menu = Menu::new();
         let (tx, events) = channel();
-        let mut native = Self { menu, entries: Vec::new(), events, last_sync: None };
+        let mut native = Self { menu, entries: Vec::new(), events, language: lang, last_sync: None };
         let app_menu = Submenu::new("SoundCraft", true);
-        native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
-        native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
-        native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
-        native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
+        native.add_item(app, &app_menu, lang.text("About SoundCraft"), "", Some("window.about".into()))?;
+        native.add_item(app, &app_menu, lang.text("Preferences..."), "", Some("setup.preferences".into()))?;
+        native.add_item(app, &app_menu, lang.text("Session Info"), "", Some("window.session_info".into()))?;
+        native.add_item(app, &app_menu, lang.text("Session Audio Health"), "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
         app_menu.append(&PredefinedMenuItem::services(None))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
         // muda's own Hide items take ⌘H and ⌥⌘H, which are Heal Separation and Copy to Send.
-        app_menu.append(&MenuItem::with_id("hide", "Hide SoundCraft", true, None))?;
-        app_menu.append(&MenuItem::with_id("hide_others", "Hide Others", true, None))?;
+        app_menu.append(&MenuItem::with_id("hide", lang.text("Hide SoundCraft"), true, None))?;
+        app_menu.append(&MenuItem::with_id("hide_others", lang.text("Hide Others"), true, None))?;
         app_menu.append(&PredefinedMenuItem::show_all(None))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
-        native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
+        native.add_item(app, &app_menu, lang.text("Quit SoundCraft"), "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
         let aliases = menus::ui_aliases();
         for root in menus::tree() {
@@ -62,10 +69,11 @@ impl NativeMenu {
     }
 
     fn add_branch(&mut self, app: &SoundApp, node: &menus::MenuNode, aliases: &[(&str, &str)]) -> muda::Result<Submenu> {
-        let submenu = Submenu::new(&node.label, true);
+        let lang = app.ui.language;
+        let submenu = Submenu::new(lang.text(&node.label), true);
         for child in &node.children {
             if child.children.is_empty() {
-                self.add_item(app, &submenu, &child.label, &child.path, menus::command_for_path(&child.path, aliases))?;
+                self.add_item(app, &submenu, lang.text(&child.label), &child.path, menus::command_for_path(&child.path, aliases))?;
             } else {
                 submenu.append(&self.add_branch(app, child, aliases)?)?;
             }
@@ -112,6 +120,7 @@ impl NativeMenu {
             return;
         }
         self.last_sync = Some(now);
+        let _lang_scope = soundcraft_ui_egui::localization::enter(app.ui.language);
         for entry in &mut self.entries {
             let (enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
             if let Some(label) = menus::live_label(app, entry.command.as_deref())

@@ -1074,7 +1074,7 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         let fmt = tracks
             .first()
             .and_then(|t| s.track(*t))
-            .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
+            .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux || t.format.channels() > 2 { t.format } else { ChannelFormat::Stereo });
         r = Route::Bus(s.add_bus(&name.clone(), fmt));
     }
     for t in &tracks {

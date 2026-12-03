@@ -102,11 +102,11 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
     let EditState {
         tool,
         edit_mode,
-        selection: _,
+        selection,
         selected_tracks: _,
         selected_clips: _,
         selected_sources,
-        playhead: _,
+        playhead,
         grid,
         nudge,
         grid_lines,
@@ -142,7 +142,7 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         pre_fader_metering,
         delay_compensation,
         keyboard_focus,
-        timeline_selection: _,
+        timeline_selection,
         flags,
         values,
     } = edit;
@@ -152,11 +152,11 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         (
             tool,
             edit_mode,
-            &navigation.selection,
+            selection,
             &navigation.selected_tracks,
             &navigation.selected_clips,
             selected_sources,
-            &navigation.playhead,
+            playhead,
             grid,
             nudge,
             grid_lines,
@@ -198,7 +198,7 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
             pre_fader_metering,
             delay_compensation,
             keyboard_focus,
-            &navigation.timeline_selection,
+            timeline_selection,
             flags,
             values,
         ),
@@ -216,11 +216,8 @@ mod tests {
     fn previous_same_document(saved: &Session, doc: &Session) -> bool {
         let mut doc = doc.clone();
         let (from, to) = (&saved.edit, &mut doc.edit);
-        to.selection = from.selection;
-        to.timeline_selection = from.timeline_selection;
         to.selected_tracks.clone_from(&from.selected_tracks);
         to.selected_clips.clone_from(&from.selected_clips);
-        to.playhead = from.playhead;
         to.zoom = from.zoom;
         for (saved, doc) in saved.tracks.iter().zip(&mut doc.tracks) {
             doc.mixer.record_arm = saved.mixer.record_arm;
@@ -240,11 +237,8 @@ mod tests {
     fn navigation_fields_are_ignored() {
         let saved = Session::default();
         let mut doc = saved.clone();
-        doc.edit.selection = Range::new(100, 200);
-        doc.edit.timeline_selection = Range::new(300, 400);
         doc.edit.selected_tracks = vec![TrackId(50)];
         doc.edit.selected_clips = vec![ClipId(60)];
-        doc.edit.playhead = 500;
         doc.edit.zoom.samples_per_px = 64.0;
         doc.edit.zoom.scroll = 600;
         doc.edit.zoom.waveform_zoom = 2.0;
@@ -258,6 +252,9 @@ mod tests {
         let edits: &[(&str, fn(&mut EditState))] = &[
             ("tool", |e| e.tool = soundcraft_model::Tool::Grabber),
             ("edit_mode", |e| e.edit_mode = soundcraft_model::EditMode::Grid),
+            ("selection", |e| e.selection = Range::new(100, 200)),
+            ("timeline_selection", |e| e.timeline_selection = Range::new(300, 400)),
+            ("playhead", |e| e.playhead = 500),
             ("selected_sources", |e| e.selected_sources.push(SourceId(1))),
             ("grid", |e| e.grid = soundcraft_time::GridValue::Seconds(2.0)),
             ("nudge", |e| e.nudge = soundcraft_time::GridValue::Seconds(2.0)),

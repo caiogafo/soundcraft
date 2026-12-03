@@ -310,9 +310,17 @@ pub fn relink_videos(s: &mut Session, session: &Path) -> Vec<String> {
             continue;
         }
         let name = Path::new(&v.path).file_name().map(PathBuf::from).unwrap_or_default();
-        let near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)]
-            .into_iter()
-            .find(|c| !name.as_os_str().is_empty() && file_found(c));
+        let mut candidates = vec![
+            session_dir.join(&name),
+            session_dir.join("Video Files").join(&name),
+            session_dir.join("Video").join(&name),
+            session_dir.join("Movies").join(&name),
+        ];
+        if let Some(parent) = session_dir.parent() {
+            candidates.push(parent.join("Video Files").join(&name));
+            candidates.push(parent.join(&name));
+        }
+        let near = candidates.into_iter().find(|c| !name.as_os_str().is_empty() && file_found(c));
         match (near, p) {
             (Some(c), _) => v.path = c.to_string_lossy().into_owned(),
             // The movie is gone: mark it offline, so the Video track never opens the stored

@@ -32,30 +32,124 @@ pub mod spot;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
-    NewSession { name: String, sample_rate: u32, demo: bool },
-    Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
-    RenameTrack { id: TrackId, name: String },
-    RenameClip { id: ClipId, name: String },
-    RenameMarker { id: soundcraft_model::MarkerId, name: String, comments: String },
-    ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
-    PathPrompt { cmd: String, title: String, path: String, key: String },
-    Number { cmd: String, title: String, key: String, value: f64, suffix: String },
-    TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
+    NewSession {
+        name: String,
+        sample_rate: u32,
+        demo: bool,
+    },
+    Bounce {
+        path: String,
+        format: EncodeFormat,
+        source: String,
+        fold_down: String,
+        interleaved: bool,
+        bit_depth: String,
+        sample_rate: u32,
+        normalize: bool,
+        dither: bool,
+        import_after: bool,
+        offline: bool,
+    },
+    RenameTrack {
+        id: TrackId,
+        name: String,
+    },
+    RenameClip {
+        id: ClipId,
+        name: String,
+    },
+    RenameMarker {
+        id: soundcraft_model::MarkerId,
+        name: String,
+        comments: String,
+    },
+    ClearClips {
+        clips: Vec<ClipId>,
+        sources: Vec<SourceId>,
+        message: String,
+    },
+    PathPrompt {
+        cmd: String,
+        title: String,
+        path: String,
+        key: String,
+    },
+    Number {
+        cmd: String,
+        title: String,
+        key: String,
+        value: f64,
+        suffix: String,
+    },
+    TempoChange {
+        at: Samples,
+        bpm: f64,
+    }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
-    Fades { shape: String },
-    StripSilence { threshold: f64, min_ms: f64, pre_ms: f64, post_ms: f64 },
+    Fades {
+        shape: String,
+    },
+    StripSilence {
+        threshold: f64,
+        min_ms: f64,
+        pre_ms: f64,
+        post_ms: f64,
+    },
     // Strip Silence › Rename: `strip` holds the Strip Silence values to return to.
-    StripSilenceRename { strip: [f64; 4], names: StripNames },
+    StripSilenceRename {
+        strip: [f64; 4],
+        names: StripNames,
+    },
     // Clip List › Auto Rename: the names that editing gives the clips it separates from `clips`.
-    AutoRename { clips: Vec<ClipId>, names: StripNames },
+    AutoRename {
+        clips: Vec<ClipId>,
+        names: StripNames,
+    },
     // `id: None` creates (Track › Group…); `id: Some` modifies that group (Groups list › Modify Group…).
-    Group { id: Option<GroupId>, name: String, edit: bool, mix: bool, members: Vec<(u64, String, bool)> },
-    Session { frame_rate: String, bit_depth: String },
+    Group {
+        id: Option<GroupId>,
+        name: String,
+        edit: bool,
+        mix: bool,
+        members: Vec<(u64, String, bool)>,
+    },
+    Session {
+        frame_rate: String,
+        bit_depth: String,
+    },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
-    Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
-    ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
-    SaveChanges { then: (String, Value) },
+    Loop {
+        by: LoopBy,
+        count: u32,
+        length: String,
+        format: soundcraft_time::TimeFormat,
+        start: Samples,
+        filled: (String, Samples),
+    },
+    ScoreSetup {
+        title: String,
+        composer: String,
+        bars_per_system: u32,
+        show_track_names: bool,
+    },
+    SaveChanges {
+        then: (String, Value),
+    },
+    ImportVideo {
+        path: String,
+        import_audio: bool,
+        location: VideoImportLocation,
+        timecode: String,
+    },
+}
+
+/// Where an imported video clip (and its optional audio) is placed on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoImportLocation {
+    SessionStart,
+    Selection,
+    Timecode,
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -98,6 +192,7 @@ impl Dialogs {
             Dialog::RenameMarker { .. } => "rename_marker",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::ImportVideo { .. } => "import_video",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::Spot(_) => "spot",
@@ -124,6 +219,18 @@ impl Dialogs {
         {
             false
         }
+    }
+
+    /// Opens the Import Video dialog pre-filled with a dropped or chosen movie path.
+    pub fn open_import_video(&mut self, e: &Engine, path: String) {
+        let s = e.session();
+        let at = s.edit.selection.start.max(0);
+        self.set(Dialog::ImportVideo {
+            path,
+            import_audio: true,
+            location: VideoImportLocation::Selection,
+            timecode: s.format_position(at, soundcraft_time::TimeFormat::Timecode),
+        });
     }
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
@@ -194,12 +301,28 @@ impl Dialogs {
                 Dialog::Bounce {
                     path: format!("{dir}/{name} Bounce.wav"),
                     format: EncodeFormat::Wav,
+                    source: "main".into(),
+                    fold_down: "none".into(),
+                    interleaved: true,
                     bit_depth: "24".into(),
+                    sample_rate: e.session().sample_rate.hz(),
                     normalize: false,
                     dither: false,
+                    import_after: false,
+                    offline: true,
                 }
             }
             "file.import_audio" => Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() },
+            "file.import_video" => {
+                let s = e.session();
+                let at = s.edit.selection.start.max(0);
+                Dialog::ImportVideo {
+                    path: home,
+                    import_audio: true,
+                    location: VideoImportLocation::Selection,
+                    timecode: s.format_position(at, soundcraft_time::TimeFormat::Timecode),
+                }
+            }
             "file.import_midi" => Dialog::PathPrompt { cmd: id.into(), title: "Import MIDI".into(), path: home, key: "path".into() },
             "session.open" => Dialog::PathPrompt { cmd: id.into(), title: "Open Session".into(), path: home, key: "path".into() },
             "session.save" if e.path.is_some() => return false,
@@ -316,6 +439,122 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
     let p = std::path::Path::new(path);
     let named = p.extension().and_then(std::ffi::OsStr::to_str).and_then(craft_audio::encode_format_for);
     if named == Some(format) { p.to_path_buf() } else { p.with_extension(format.extension()) }
+}
+
+struct BounceFields<'a> {
+    path: &'a mut String,
+    format: &'a mut EncodeFormat,
+    source: &'a mut String,
+    fold_down: &'a mut String,
+    interleaved: &'a mut bool,
+    bit_depth: &'a mut String,
+    sample_rate: &'a mut u32,
+    normalize: &'a mut bool,
+    dither: &'a mut bool,
+    import_after: &'a mut bool,
+    offline: &'a mut bool,
+}
+
+fn bounce_dialog_body(app: &mut SoundApp, ui: &mut egui::Ui, f: BounceFields<'_>) {
+    bounce_file_row(app, ui, f.path, f.format);
+    let busses: Vec<(String, soundcraft_model::ChannelFormat)> = app.engine.session().busses.iter().map(|b| (b.name.clone(), b.format)).collect();
+    let main_fmt = app.engine.session().main_format();
+    let src_fmt = if f.source == "main" {
+        main_fmt
+    } else {
+        busses.iter().find(|(n, _)| n == f.source).map_or(soundcraft_model::ChannelFormat::Stereo, |(_, fmt)| *fmt)
+    };
+    egui::Grid::new("bounce_settings_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label(crate::localization::text("File Type"));
+        craft_ui::ComboBox::from_id_salt("bounce_file_type").selected_text(f.format.container().name()).show_ui(ui, |ui| {
+            for &fmt in EncodeFormat::ALL {
+                ui.selectable_value(f.format, fmt, fmt.container().name());
+            }
+        });
+        ui.end_row();
+
+        ui.label(crate::localization::text("Mix Source"));
+        let src_text = if f.source == "main" { format!("{} ({})", crate::localization::text("Main Out"), src_fmt.label()) } else { f.source.clone() };
+        craft_ui::ComboBox::from_id_salt("bounce_mix_source").selected_text(src_text).show_ui(ui, |ui| {
+            let main_label = format!("{} ({})", crate::localization::text("Main Out"), main_fmt.label());
+            ui.selectable_value(f.source, "main".into(), main_label);
+            for (bname, bfmt) in &busses {
+                ui.selectable_value(f.source, bname.clone(), format!("{bname} ({})", bfmt.label()));
+            }
+        });
+        ui.end_row();
+
+        ui.label(crate::localization::text("Channel Layout"));
+        let layout_label = match f.fold_down.as_str() {
+            "mono" => crate::localization::text("Mono (Summed)").to_string(),
+            "stereo" => crate::localization::text("Stereo").to_string(),
+            "5.0" => crate::localization::text("5.0 (No LFE)").to_string(),
+            _ => format!("{} ({})", crate::localization::text("Session"), src_fmt.label()),
+        };
+        craft_ui::ComboBox::from_id_salt("bounce_channel_layout").selected_text(layout_label).show_ui(ui, |ui| {
+            let sess_label = format!("{} ({})", crate::localization::text("Session"), src_fmt.label());
+            ui.selectable_value(f.fold_down, "none".into(), sess_label);
+            if src_fmt.channels() >= 6 {
+                ui.selectable_value(f.fold_down, "5.0".into(), crate::localization::text("5.0 (No LFE)"));
+            }
+            if src_fmt.channels() > 2 {
+                ui.selectable_value(f.fold_down, "stereo".into(), crate::localization::text("Stereo"));
+            }
+            ui.selectable_value(f.fold_down, "mono".into(), crate::localization::text("Mono (Summed)"));
+        });
+        ui.end_row();
+
+        let out_ch = if f.fold_down == "mono" {
+            1
+        } else if f.fold_down == "stereo" {
+            2
+        } else {
+            src_fmt.channels()
+        };
+        ui.label(crate::localization::text("Interleaving"));
+        ui.add_enabled_ui(out_ch > 1, |ui| {
+            let il_text = crate::localization::text(if *f.interleaved { "Interleaved" } else { "Multiple Mono" });
+            craft_ui::ComboBox::from_id_salt("bounce_interleaving").selected_text(il_text).show_ui(ui, |ui| {
+                ui.selectable_value(f.interleaved, true, crate::localization::text("Interleaved"));
+                ui.selectable_value(f.interleaved, false, crate::localization::text("Multiple Mono"));
+            });
+        });
+        ui.end_row();
+
+        ui.label(crate::localization::text("Bit Depth"));
+        ui.horizontal(|ui| {
+            craft_ui::ComboBox::from_id_salt("bounce_bit_depth").selected_text(format!("{}-bit", f.bit_depth)).show_ui(ui, |ui| {
+                for b in ["16", "24", "32f"] {
+                    ui.selectable_value(f.bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+                }
+            });
+            ui.label(crate::localization::text("Sample Rate"));
+            craft_ui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{} Hz", f.sample_rate)).show_ui(ui, |ui| {
+                for sr in [44_100u32, 48_000, 88_200, 96_000, 192_000] {
+                    ui.selectable_value(f.sample_rate, sr, format!("{sr} Hz"));
+                }
+            });
+        });
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        crate::widgets::checkbox(ui, f.normalize, crate::localization::text("Normalize to -0.1 dBFS"));
+        ui.add_enabled_ui(f.bit_depth.as_str() != "32f", |ui| {
+            crate::widgets::checkbox(ui, f.dither, crate::localization::text("Dither (TPDF)")).on_hover_text(crate::localization::text(
+                "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers.",
+            ));
+        });
+    });
+    ui.horizontal(|ui| {
+        crate::widgets::checkbox(ui, f.import_after, crate::localization::text("Import After Bounce"));
+        crate::widgets::checkbox(ui, f.offline, crate::localization::text("Offline"));
+    });
+    ui.label(
+        egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
+            .small()
+            .color(Tokens::current().text_dim),
+    );
 }
 
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
@@ -495,6 +734,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::RenameMarker { .. } => "Rename Marker",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
+        Dialog::ImportVideo { .. } => "Import Video",
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
@@ -537,11 +777,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(crate::localization::text("Name"));
                         crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
                     });
-                    craft_ui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                        for r in soundcraft_time::SampleRate::COMMON {
-                            ui.selectable_value(sample_rate, r, format!("{r} Hz"));
-                        }
-                    });
+                    craft_ui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(
+                        ui,
+                        |ui| {
+                            for r in soundcraft_time::SampleRate::COMMON {
+                                ui.selectable_value(sample_rate, r, format!("{r} Hz"));
+                            }
+                        },
+                    );
                     crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
                     if buttons(ui, "Create", enter) {
                         action = Some((
@@ -550,54 +793,38 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ));
                     }
                 }
-                Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
-                    bounce_file_row(app, ui, path, format);
-                    ui.horizontal(|ui| {
-                        craft_ui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
-                            for &f in EncodeFormat::ALL {
-                                ui.selectable_value(format, f, f.container().name());
-                            }
-                        });
-                        craft_ui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
-                    });
-                    crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
-                    // 32-bit float keeps every sample as it is: there is nothing to dither.
-                    ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
-                        crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
-                            .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
-                    });
-                    let fold_key = egui::Id::unique("bounce_fold_down");
-                    let mut fold_choice: String = ui.ctx().memory(|m| m.data.get_temp(fold_key)).unwrap_or_else(|| "none".into());
-                    if app.engine.session().main_format().channels() >= 6 {
-                        ui.horizontal(|ui| {
-                            ui.label(crate::localization::text("Channel Layout"));
-                            let label = match fold_choice.as_str() {
-                                "5.0" => "5.0 (No LFE)",
-                                "stereo" => "Stereo Fold-down",
-                                _ => "Session (5.1+)",
-                            };
-                            craft_ui::ComboBox::from_id_salt("bounce_channel_layout").selected_text(label).show_ui(ui, |ui| {
-                                ui.selectable_value(&mut fold_choice, "none".into(), "Session (5.1+)");
-                                ui.selectable_value(&mut fold_choice, "5.0".into(), "5.0 (No LFE)");
-                                ui.selectable_value(&mut fold_choice, "stereo".into(), "Stereo Fold-down");
-                            });
-                        });
-                        ui.ctx().memory_mut(|m| m.data.insert_temp(fold_key, fold_choice.clone()));
-                    }
-                    ui.label(
-                        egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
-                            .small()
-                            .color(Tokens::current().text_dim),
+                Dialog::Bounce { path, format, source, fold_down, interleaved, bit_depth, sample_rate, normalize, dither, import_after, offline } => {
+                    bounce_dialog_body(
+                        app,
+                        ui,
+                        BounceFields {
+                            path,
+                            format,
+                            source,
+                            fold_down,
+                            interleaved,
+                            bit_depth,
+                            sample_rate,
+                            normalize,
+                            dither,
+                            import_after,
+                            offline,
+                        },
                     );
                     if buttons(ui, "Bounce", enter) {
                         let p = bounce_path(path, *format);
-                        bounce_params = Some(
-                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "fold_down": fold_choice}),
-                        );
+                        bounce_params = Some(json!({
+                            "path": p.to_string_lossy(),
+                            "format": format.extension(),
+                            "source": source,
+                            "fold_down": fold_down,
+                            "interleaved": interleaved,
+                            "bit_depth": bit_depth,
+                            "sample_rate": sample_rate,
+                            "normalize": normalize,
+                            "dither": *dither && bit_depth.as_str() != "32f",
+                            "import_after": import_after,
+                        }));
                     }
                 }
                 Dialog::RenameTrack { id, name } => {
@@ -639,9 +866,55 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(c);
                     }
                 }
+                Dialog::ImportVideo { path, import_audio, location, timecode } => {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("File"));
+                        crate::widgets::named_text_field(
+                            ui.add(egui::TextEdit::singleline(path).desired_width(380.0)),
+                            crate::localization::text("Path"),
+                        );
+                        if let Some(pick) = &app.services.pick_open
+                            && ui.button(crate::localization::text("Browse…")).clicked()
+                            && let Some(p) = pick("file.import_video", &[])
+                        {
+                            match unicode(&p) {
+                                Ok(text) => *path = text.to_owned(),
+                                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    crate::widgets::checkbox(ui, import_audio, crate::localization::text("Import audio from file"));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Location"));
+                        ui.radio_value(location, VideoImportLocation::SessionStart, crate::localization::text("Session Start"));
+                        ui.radio_value(location, VideoImportLocation::Selection, crate::localization::text("Selection"));
+                        ui.radio_value(location, VideoImportLocation::Timecode, crate::localization::text("Timecode"));
+                    });
+                    if *location == VideoImportLocation::Timecode {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::localization::text("Spot to Timecode"));
+                            crate::widgets::named_text_field(
+                                ui.add(egui::TextEdit::singleline(timecode).desired_width(120.0)),
+                                crate::localization::text("Timecode"),
+                            );
+                        });
+                    }
+                    if buttons(ui, "Import", enter) && !path.trim().is_empty() {
+                        let mut params = json!({"path": path, "import_audio": *import_audio});
+                        match *location {
+                            VideoImportLocation::SessionStart => params["at"] = json!(0),
+                            VideoImportLocation::Selection => params["at"] = json!(app.engine.session().edit.selection.start.max(0)),
+                            VideoImportLocation::Timecode => params["timecode"] = json!(timecode.trim()),
+                        }
+                        action = Some(("file.import_video".into(), params));
+                    }
+                }
                 Dialog::Number { cmd, key, value, suffix, .. } => {
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(value).speed(0.1)).accessible_name(crate::localized_format!("Value in {suffix}", suffix = suffix));
+                        ui.add(egui::DragValue::new(value).speed(0.1))
+                            .accessible_name(crate::localized_format!("Value in {suffix}", suffix = suffix));
                         ui.label(suffix.as_str());
                     });
                     if buttons(ui, "OK", enter) {
@@ -729,16 +1002,20 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::Session { frame_rate, bit_depth } => {
-                    craft_ui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(ui, |ui| {
-                        for r in soundcraft_time::FrameRate::ALL {
-                            ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
-                        }
-                    });
-                    craft_ui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(ui, |ui| {
-                        for b in ["16", "24", "32f"] {
-                            ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
-                        }
-                    });
+                    craft_ui::ComboBox::from_label(crate::localization::text("Timecode Rate"))
+                        .selected_text(crate::localization::text(frame_rate.as_str()))
+                        .show_ui(ui, |ui| {
+                            for r in soundcraft_time::FrameRate::ALL {
+                                ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
+                            }
+                        });
+                    craft_ui::ComboBox::from_label(crate::localization::text("Bit Depth"))
+                        .selected_text(crate::localization::text(bit_depth.as_str()))
+                        .show_ui(ui, |ui| {
+                            for b in ["16", "24", "32f"] {
+                                ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
+                            }
+                        });
                     if buttons(ui, "OK", enter) {
                         action = Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth})));
                     }

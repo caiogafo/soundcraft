@@ -466,3 +466,30 @@ fn save_copy_leaves_the_open_session_alone() {
     assert!(from_copy.session().track_by_name("Extra").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bounce_supports_mono_sum_multi_mono_sample_rate_and_import_after() {
+    let mut e = crate::demo::demo_engine();
+    let dir = std::env::temp_dir().join(format!("soundcraft-bounce-opts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Mono (Summed) at 44.1 kHz.
+    let mono_path = dir.join("MonoMix.wav");
+    e.execute("file.bounce_mix", &json!({"path": mono_path.to_string_lossy(), "start": 0, "end": 4800, "fold_down": "mono", "sample_rate": 44100}))
+        .unwrap();
+    let (_, mono_buf) = craft_audio::decode(&std::fs::read(&mono_path).unwrap(), None).unwrap();
+    assert_eq!(mono_buf.channels.len(), 1);
+    assert_eq!(mono_buf.sample_rate, 44_100);
+
+    // Multiple Mono (.L.wav + .R.wav) with Import After Bounce.
+    let tracks_before = e.session().tracks.len();
+    let mm_path = dir.join("SplitMix.wav");
+    e.execute("file.bounce_mix", &json!({"path": mm_path.to_string_lossy(), "start": 0, "end": 4800, "interleaved": false, "import_after": true}))
+        .unwrap();
+    assert!(dir.join("SplitMix.L.wav").is_file());
+    assert!(dir.join("SplitMix.R.wav").is_file());
+    assert_eq!(e.session().tracks.len(), tracks_before + 2, "both mono stems imported onto new tracks");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

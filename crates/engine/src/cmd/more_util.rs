@@ -140,6 +140,16 @@ fn max_render(s: &Session) -> Samples {
     s.sample_rate.samples(3600.0).min(soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as Samples)
 }
 
+/// Upper bound on TCE-trimmed clip length for `c`, respecting both `max_render` and `render_limit`.
+pub fn max_tce_len(s: &Session, c: &Clip) -> Samples {
+    let channels = match c.content {
+        ClipContent::Audio { source, .. } => s.pool.get(source).map_or(2, |a| a.buffer.channels.len().max(1)),
+        _ => 2,
+    };
+    let limit = Samples::try_from(crate::io::render_limit(channels)).unwrap_or(Samples::MAX);
+    max_render(s).min(limit).max(1)
+}
+
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
 /// source. Returns `Ok(None)` for MIDI clips or missing audio.
 pub fn render_stretched(s: &mut Session, cmd: &str, c: &Clip, out_len: Samples) -> Result<Option<SourceId>> {

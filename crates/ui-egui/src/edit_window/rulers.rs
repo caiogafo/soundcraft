@@ -97,8 +97,16 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         let h = ruler_height(id);
         let row = Rect::from_min_max(pos2(tl.min.x, y0), pos2(tl.max.x, y0 + h));
         let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(area.min.x + HEADER_W, y0 + h));
+        let lab_click = Rect::from_min_max(pos2(area.min.x + 58.0, y0), pos2(area.min.x + HEADER_W, y0 + h));
         y0 += h;
         let painter = ui.painter().with_clip_rect(row);
+        let lresp = ui
+            .interact(lab_click, ui.scope_id().with(("ruler_label", i, id.as_str())), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(crate::localization::text("Rulers"));
+        if lresp.hovered() {
+            ui.painter().rect_filled(lab_click.shrink(1.0), 2.0, t.panel_bg2);
+        }
         ui.painter().text(
             pos2(lab.max.x - 12.0, lab.center().y),
             Align2::RIGHT_CENTER,
@@ -106,6 +114,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             bold(11.0),
             t.ruler_text,
         );
+        egui::Popup::menu(&lresp).show(|ui| ruler_quick_menu(app, ui));
         let fmt = TimeFormat::from_id(id);
         match id.as_str() {
             "tempo" => {
@@ -419,7 +428,40 @@ pub(super) fn column_titles(ui: &Ui, rulers: Rect, cols: &[Column]) {
     }
 }
 
-/// The Edit window view selector: which columns sit beside the track headers.
+/// Quick menu on ruler headers and inside Views: switches the primary counter/ruler or toggles rulers.
+fn ruler_quick_menu(app: &mut SoundApp, ui: &mut Ui) {
+    let main_id = app.engine.session().edit.main_counter.id();
+    ui.strong(crate::localization::text("Main Counter"));
+    for (rid, label) in
+        [("bars_beats", "Bars|Beats"), ("min_secs", "Min:Secs"), ("timecode", "Timecode"), ("feet_frames", "Feet+Frames"), ("samples", "Samples")]
+    {
+        if ui.selectable_label(main_id == rid, crate::localization::text(label)).clicked() {
+            let _ = app.run("view.main_counter", json!({"format": rid}));
+            let _ = app.run("view.ruler", json!({"ruler": rid, "visible": true}));
+            ui.close();
+        }
+    }
+    ui.separator();
+    ui.strong(crate::localization::text("Rulers"));
+    let active = app.engine.session().edit.rulers.clone();
+    for (rid, label) in [
+        ("bars_beats", "Bars|Beats"),
+        ("min_secs", "Min:Secs"),
+        ("timecode", "Timecode"),
+        ("feet_frames", "Feet+Frames"),
+        ("samples", "Samples"),
+        ("tempo", "Tempo"),
+        ("meter", "Meter"),
+        ("markers", "Markers"),
+    ] {
+        let on = active.iter().any(|r| r == rid);
+        if ui.selectable_label(on, crate::localization::text(label)).clicked() {
+            let _ = app.run("view.ruler", json!({"ruler": rid, "visible": !on}));
+        }
+    }
+}
+
+/// The Edit window view selector: which columns sit beside the track headers, plus ruler toggles.
 pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
     let r = Rect::from_min_size(rulers.min + vec2(6.0, 5.0), vec2(50.0, 18.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
@@ -429,10 +471,12 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let shown = edit_columns(app.engine.session());
         for (id, label, _, _) in COLUMNS {
-            if ui.add(egui::Button::new(label).selected(shown.iter().any(|c| c.0 == id))).clicked() {
+            if ui.add(egui::Button::new(crate::localization::text(label)).selected(shown.iter().any(|c| c.0 == id))).clicked() {
                 let _ = app.run(&format!("view.edit_{id}"), json!({}));
             }
         }
+        ui.separator();
+        ui.menu_button(crate::localization::text("Rulers"), |ui| ruler_quick_menu(app, ui));
         ui.separator();
         if ui.button(crate::localization::text("All")).clicked() {
             let _ = app.run("view.edit_all", json!({}));

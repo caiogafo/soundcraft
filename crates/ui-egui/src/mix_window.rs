@@ -11,11 +11,13 @@ use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
 use soundcraft_playback::MeterSnapshot;
 
+mod output_window;
 mod plugin_menu;
 mod routing;
 mod sends;
 mod slots;
 
+pub(crate) use output_window::{output_windows, surround_pan_controls, toggle_output_window};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
@@ -111,7 +113,7 @@ fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
 }
 
 /// Ballistic per-channel meter levels for multichannel strips, kept in egui memory.
-fn channel_levels(ui: &Ui, key: (&str, u64), peaks: &[f32], n: usize) -> Vec<f32> {
+pub(crate) fn channel_levels(ui: &Ui, key: (&str, u64), peaks: &[f32], n: usize) -> Vec<f32> {
     let id = egui::Id::unique(key);
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.25);
     let fall = 10f32.powf(-26.0 * dt / 20.0);
@@ -417,12 +419,13 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             );
             route_popup(app, &resp, id, true);
         }
-        let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
+        let (sel_r, fader_r) = (out_r.with_max_x(out_r.max.x - 12.0), out_r.with_min_x(out_r.max.x - 11.0));
+        let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(sel_r));
         let output = route_name(app, &track.mixer.output);
         let resp = selector_box_named(
             &mut c,
-            out_r.width(),
-            out_r.height(),
+            sel_r.width(),
+            sel_r.height(),
             &output,
             t.text,
             SelectorLabels {
@@ -432,6 +435,14 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             },
         );
         route_popup(app, &resp, id, false);
+        let fresp = ui.interact(fader_r, ui.scope_id().with(("mix_out_fader", id.0)), Sense::click());
+        raised_key(ui.painter(), fader_r, t.slot_face, fresp.hovered());
+        let fc = fader_r.center();
+        ui.painter().vline(fc.x, fc.y - 4.5..=fc.y + 4.5, Stroke::new(1.0, t.text));
+        ui.painter().rect_filled(Rect::from_center_size(fc + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, t.text);
+        if fresp.on_hover_text(crate::localization::text("Track Output")).clicked() {
+            toggle_output_window(app, id);
+        }
         // Automation mode.
         let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + 2.0 * 18.0), vec2(inner_w - 4.0, 16.0));
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);

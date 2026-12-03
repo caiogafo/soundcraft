@@ -78,6 +78,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("clip.rename", "Rename...", ["Clip"], Some("Cmd+Alt+Shift+R"), "{clip?, name}", has_selection, rename),
         cmd!("clip.gain", "Clip Gain", [], None, "{clips?, db | delta_db}", has_selection, gain),
+        cmd!(
+            "clip.gain_point",
+            "Clip Gain Breakpoint",
+            [],
+            None,
+            "{clip, rel, db?, from?, remove?: false} — adds, moves or removes a breakpoint on a clip's gain line",
+            always,
+            gain_point
+        ),
         cmd!("clip.gain_nudge_up", "Nudge Clip Gain Up", [], Some("Ctrl+Shift+Up"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, 1.0)),
         cmd!("clip.gain_nudge_down", "Nudge Clip Gain Down", [], Some("Ctrl+Shift+Down"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, -1.0)),
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
@@ -147,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             elastic
         ),
         cmd!("clip.remove_warp", "Remove Warp", ["Clip"], None, "{clips?}", has_selection, remove_warp),
-        cmd!("clip.tce_trim", "TCE Trim", ["Clip"], None, "{clip, start?, end?}", has_selection, tce_trim),
+        cmd!("clip.tce_trim", "TCE Trim", ["Clip"], None, "{clip, start?, end?}", always, tce_trim),
         cmd!(
             "clip.place_source",
             "Place Audio File",
@@ -283,18 +292,23 @@ fn tce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
         .filter(|(_, c)| !c.edit_locked && c.is_audio() && c.length > 0)
         .map(|(t, c)| (t, c.clone()))
         .ok_or_else(|| bad("clip.tce_trim", "audio clip not found or edit-locked"))?;
-    let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
-    let lo = others.clone().filter(|c| c.start < old.start).map(soundcraft_model::Clip::end).max().unwrap_or(0).max(0);
-    let hi = others.filter(|c| c.start > old.start).map(|c| c.start).min().unwrap_or(Samples::MAX);
-    let mut new_start = start.map_or(old.start, |v| v.clamp(lo.min(old.start), old.end().saturating_sub(1)));
-    let mut new_end = end.map_or(old.end(), |v| v.clamp(new_start.saturating_add(1), hi.max(old.end())));
-    let min_len = (old.length / 10).max(1);
-    let max_len = old.length.saturating_mul(10);
+    let mut new_start = start.map_or(old.start, |v| v.clamp(0, old.end().saturating_sub(1)));
+    let mut new_end = end.map_or(old.end(), |v| v.max(new_start.saturating_add(1)));
+    if new_start == old.start && new_end == old.end() {
+        return Ok(json!({"start": old.start, "end": old.end()}));
+    }
+    let stretch = if old.stretch.is_finite() && old.stretch > 0.0 { old.stretch } else { 1.0 };
+    let src_len = ((old.length as f64) / stretch).round().max(1.0);
+    let min_len = ((src_len * 0.1).ceil() as Samples).max(1);
+    let max_len = ((src_len * 10.0).floor() as Samples).min(super::more_util::max_tce_len(s, &old)).max(min_len);
     let new_len = new_end.saturating_sub(new_start).clamp(min_len, max_len);
     if start.is_some() && end.is_none() {
         new_start = new_end.saturating_sub(new_len).max(0);
     } else {
         new_end = new_start.saturating_add(new_len);
+    }
+    if new_start == old.start && new_end == old.end() {
+        return Ok(json!({"start": old.start, "end": old.end()}));
     }
     let final_len = new_end.saturating_sub(new_start).max(1);
     let Some(src) = super::more_util::render_stretched(s, "clip.tce_trim", &old, final_len)? else {
@@ -446,6 +460,40 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
 fn nudge_gain(e: &mut Engine, p: &Value, db: f64) -> Result<Value> {
     let clips = clip_ids_param(e, p);
     gain(e, &json!({"clips": clips, "delta_db": db}))
+}
+
+fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = super::clip_id(p, "clip.gain_point")?;
+    let rel = p.get("rel").and_then(Value::as_i64).ok_or_else(|| bad("clip.gain_point", "`rel` required"))?;
+    let remove = super::bool_or(p, "remove", false);
+    let from = p.get("from").and_then(Value::as_i64);
+    let db_val = p.get("db").and_then(Value::as_f64);
+    if !remove && db_val.is_none() {
+        return Err(bad("clip.gain_point", "`db` required unless `remove` is true"));
+    }
+    let s = e.session_mut();
+    let Some(c) = s.find_clip_mut(id).filter(|c| !c.edit_locked && c.is_audio() && c.length > 0) else {
+        return Err(bad("clip.gain_point", "audio clip not found or edit-locked"));
+    };
+    let clamped_rel = rel.clamp(0, c.length);
+    let mut pts: Vec<(Samples, f32)> = if c.gain_env.is_empty() {
+        vec![(0, c.gain_db), (c.length, c.gain_db)]
+    } else {
+        c.gain_env.iter().map(|&(o, v)| (o, c.gain_db + v)).collect()
+    };
+    if remove {
+        pts.retain(|&(o, _)| o != clamped_rel);
+        super::more_util::set_clip_env(c, pts);
+        return Ok(json!({"clip": id.0, "removed": clamped_rel}));
+    }
+    if let Some(prev) = from {
+        pts.retain(|&(o, _)| o != prev);
+    }
+    pts.retain(|&(o, _)| o != clamped_rel);
+    let db = db_val.map_or(0.0, |v| if v.is_finite() { (v as f32).clamp(-36.0, 36.0) } else { 0.0 });
+    pts.push((clamped_rel, db));
+    super::more_util::set_clip_env(c, pts);
+    Ok(json!({"clip": id.0, "rel": clamped_rel, "db": db}))
 }
 
 /// Sync point 0 is "none" (edit_window only draws one when > 0).
@@ -665,5 +713,32 @@ mod tests {
         assert_eq!([sync_of(&e, a), sync_of(&e, b)], [0, 0]);
         assert!(e.undo());
         assert_eq!([sync_of(&e, a), sync_of(&e, b)], [1_000, 2_000]);
+    }
+
+    #[test]
+    fn clip_gain_point_adds_moves_and_removes_breakpoints() {
+        let (mut e, [a, _, _]) = three_clips();
+        assert!(e.execute("clip.gain_point", &json!({})).is_err());
+        e.execute("clip.gain_point", &json!({"clip": a.0, "rel": 2_000, "db": -6.0})).unwrap();
+        let env = &e.session().find_clip(a).unwrap().1.gain_env;
+        assert!(env.iter().any(|&(o, db)| o == 2_000 && (db - -6.0).abs() < 1e-4));
+        e.execute("clip.gain_point", &json!({"clip": a.0, "from": 2_000, "rel": 3_000, "db": 4.5})).unwrap();
+        let env = &e.session().find_clip(a).unwrap().1.gain_env;
+        assert!(!env.iter().any(|&(o, _)| o == 2_000));
+        assert!(env.iter().any(|&(o, db)| o == 3_000 && (db - 4.5).abs() < 1e-4));
+        e.execute("clip.gain_point", &json!({"clip": a.0, "rel": 3_000, "remove": true})).unwrap();
+        let (_, clip) = e.session().find_clip(a).unwrap();
+        assert!(clip.gain_env.is_empty(), "returning to flat endpoints collapses to static gain");
+    }
+
+    #[test]
+    fn tce_trim_expands_over_adjacent_clip() {
+        let (mut e, [a, b, _]) = three_clips();
+        let b_end = e.session().find_clip(b).unwrap().1.end();
+        let new_a_end = e.session().find_clip(b).unwrap().1.start + 500;
+        e.execute("clip.tce_trim", &json!({"clip": a.0, "end": new_a_end})).unwrap();
+        assert_eq!(e.session().find_clip(a).unwrap().1.end(), new_a_end);
+        let (_, b_after) = e.session().find_clip(b).unwrap();
+        assert_eq!((b_after.start, b_after.end()), (new_a_end, b_end), "adjacent clip is trimmed to make room");
     }
 }

@@ -132,12 +132,18 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         None => dt,
     };
     if copy {
-        let copies: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| {
-            let mut copy = *n;
-            copy.start = copy.start.saturating_add(dt).max(0);
-            copy.pitch = i64::from(copy.pitch).saturating_add(ds).clamp(0, 127) as u8;
-            copy
-        }).collect();
+        let copies: Vec<Note> = seq
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| idx.contains(i))
+            .map(|(_, n)| {
+                let mut copy = *n;
+                copy.start = copy.start.saturating_add(dt).max(0);
+                copy.pitch = i64::from(copy.pitch).saturating_add(ds).clamp(0, 127) as u8;
+                copy
+            })
+            .collect();
         seq.notes.extend(copies.iter().copied());
     } else {
         for (i, n) in seq.notes.iter_mut().enumerate() {

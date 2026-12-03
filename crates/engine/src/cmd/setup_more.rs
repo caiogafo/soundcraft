@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0}",
+            "{action?: list|create_bus|rename_bus|format_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0}",
             always,
             io_setup
         ),
@@ -327,6 +327,10 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             let b = s.busses.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
             b.name = to;
+        }
+        "format_bus" => {
+            let b = s.busses.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
+            b.format = format;
         }
         "delete_bus" => {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
@@ -595,6 +599,8 @@ mod tests {
         e.execute("setup.io", &json!({"action": "create_bus", "name": "Drums"})).unwrap();
         e.execute("setup.io", &json!({"action": "rename_bus", "name": "Verb", "new_name": "Hall"})).unwrap();
         assert!(e.session().bus_by_name("Hall").is_some());
+        e.execute("setup.io", &json!({"action": "format_bus", "name": "Hall", "format": "5.1"})).unwrap();
+        assert_eq!(e.session().bus_by_name("Hall").unwrap().format, ChannelFormat::Surround51);
         e.execute("setup.io", &json!({"action": "delete_bus", "name": "Hall"})).unwrap();
         assert!(
             e.session().tracks.iter().all(|t| t

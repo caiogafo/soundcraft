@@ -23,22 +23,30 @@ pub fn start(app: &mut SoundApp, params: &Value) {
 /// the window is hidden as long as a repaint is requested, so a bounce doesn't pause then.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &mut app.bounce else { return };
-    app.ui.status = match job.step(slice()) {
+    let import_after = job.import_after();
+    let written = job.written_paths();
+    let start_at = job.range().start.max(0);
+    let file_name = job.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let res = job.step(slice());
+    let mut imported = false;
+    let status = match res {
         Ok(None) => {
             ctx.request_repaint();
             return;
         }
         Ok(Some(done)) => {
-            crate::localized_format!(
-                "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)",
-                job.path().file_name().unwrap_or_default().to_string_lossy(),
-                done.peak_db,
-                done.lufs
-            )
+            imported = import_after;
+            crate::localized_format!("Bounced {} (peak {:.1} dBFS, {:.1} LUFS)", file_name, done.peak_db, done.lufs)
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
     app.bounce = None;
+    if imported {
+        for p in written {
+            let _ = app.run("file.import_audio", serde_json::json!({"path": p.to_string_lossy(), "at": start_at}));
+        }
+    }
+    app.ui.status = status;
 }
 
 /// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
