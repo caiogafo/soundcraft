@@ -172,7 +172,10 @@ fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc093_0031, 0xc093_0031], [0xc162_e790, 0xbdcc_ccbf, 0xbdcc_ccbf]];
+const PINNED: [[u32; 3]; 2] = [
+    [(-18.694658_f32).to_bits(), (-4.7498665_f32).to_bits(), (-4.7498665_f32).to_bits()],
+    [(-14.044791_f32).to_bits(), (-0.1_f32).to_bits(), (-0.1_f32).to_bits()],
+];
 
 #[test]
 fn demo_bounce_levels_are_pinned() {

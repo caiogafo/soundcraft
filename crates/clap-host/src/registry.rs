@@ -1,5 +1,6 @@
 //! The process-wide CLAP registry: scan cache, leaked `PluginInfo`s, instantiation.
 
+use crate::cache::{BundleStamp, CacheEntry, DiskCache, probe_subprocess};
 use crate::ffi::{Bundle, Instance, RawParam};
 use crate::plugin::ClapPlugin;
 use crate::scan as paths;
@@ -18,6 +19,9 @@ const MAX_CHOICES: f64 = 128.0;
 struct Registry {
     scanned: Option<Vec<ClapDescriptor>>,
     extra_dirs: Vec<PathBuf>,
+    probe_exe: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+    disk_cache: DiskCache,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     infos: HashMap<String, &'static PluginInfo>,
@@ -70,11 +74,100 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
     out
 }
 
+fn scan_with_cache(dirs: &[PathBuf], probe_exe: Option<&Path>, cache: &mut DiskCache) -> (Vec<ClapDescriptor>, bool) {
+    let mut out: Vec<ClapDescriptor> = Vec::new();
+    let mut dirty = false;
+    for path in paths::find_bundles(dirs) {
+        let stamp = BundleStamp::for_path(&path);
+        if let (Some(st), Some(entry)) = (stamp, cache.entries.get(&path))
+            && entry.stamp == st
+        {
+            if let Some(reason) = &entry.quarantine_reason {
+                log::debug!("clap: skipping quarantined bundle {} ({reason})", path.display());
+            } else {
+                for d in &entry.plugins {
+                    if !out.iter().any(|o| o.id == d.id) {
+                        out.push(d.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let probed = match probe_exe {
+            Some(exe) => probe_subprocess(exe, &path),
+            None => load_bundle(&path).map_err(|e| e.to_string()),
+        };
+        match probed {
+            Ok(ds) => {
+                if let Some(st) = stamp {
+                    cache.entries.insert(path.clone(), CacheEntry { stamp: st, plugins: ds.clone(), quarantine_reason: None });
+                    dirty = true;
+                }
+                for d in ds {
+                    if !out.iter().any(|o| o.id == d.id) {
+                        out.push(d);
+                    }
+                }
+            }
+            Err(reason) => {
+                log::warn!("clap scan quarantined {}: {reason}", path.display());
+                if probe_exe.is_some()
+                    && let Some(st) = stamp
+                {
+                    cache.entries.insert(path.clone(), CacheEntry { stamp: st, plugins: Vec::new(), quarantine_reason: Some(reason) });
+                    dirty = true;
+                }
+            }
+        }
+    }
+    out.sort_by_key(|d| d.name.to_lowercase());
+    (out, dirty)
+}
+
+pub fn configure_scanner(probe_exe: Option<PathBuf>, cache_dir: Option<PathBuf>) {
+    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    r.probe_exe = probe_exe;
+    r.cache_path = cache_dir.map(|d| d.join("clap-scan-cache.json"));
+    if let Some(p) = r.cache_path.clone() {
+        r.disk_cache = DiskCache::load(&p);
+    }
+}
+
+pub fn quarantined() -> Vec<(PathBuf, String)> {
+    registry().lock().unwrap_or_else(PoisonError::into_inner).disk_cache.quarantined()
+}
+
+pub fn clear_quarantine() {
+    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = r.disk_cache.clear_quarantine();
+    if changed && let Some(p) = r.cache_path.clone() {
+        r.disk_cache.save(&p);
+    }
+    r.scanned = None;
+    r.failed.clear();
+}
+
+pub fn extra_search_dirs() -> Vec<PathBuf> {
+    registry().lock().unwrap_or_else(PoisonError::into_inner).extra_dirs.clone()
+}
+
+pub fn remove_search_dir(dir: &Path) {
+    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    r.extra_dirs.retain(|d| d != dir);
+    r.scanned = None;
+}
+
 fn ensure_scanned(r: &mut Registry) -> &Vec<ClapDescriptor> {
     if r.scanned.is_none() {
         let mut dirs = paths::default_search_paths();
         dirs.extend(r.extra_dirs.iter().cloned());
-        r.scanned = Some(scan_paths(&dirs));
+        let probe = r.probe_exe.clone();
+        let cache_path = r.cache_path.clone();
+        let (found, dirty) = scan_with_cache(&dirs, probe.as_deref(), &mut r.disk_cache);
+        if dirty && let Some(p) = cache_path {
+            r.disk_cache.save(&p);
+        }
+        r.scanned = Some(found);
     }
     r.scanned.get_or_insert_with(Vec::new)
 }
@@ -100,22 +193,26 @@ pub fn is_scanning() -> bool {
 
 /// Starts a background scan if the registry has not scanned yet, without blocking the UI thread.
 pub fn start_scan() {
-    let dirs = {
+    let (dirs, probe_exe, cache_path, mut cache) = {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
         if r.scanned.is_some() {
             return;
         }
         let mut dirs = paths::default_search_paths();
         dirs.extend(r.extra_dirs.iter().cloned());
-        dirs
+        (dirs, r.probe_exe.clone(), r.cache_path.clone(), r.disk_cache.clone())
     };
     if SCANNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
     let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(move || {
         let _guard = ScanGuard;
-        let found = scan_paths(&dirs);
+        let (found, dirty) = scan_with_cache(&dirs, probe_exe.as_deref(), &mut cache);
+        if dirty && let Some(p) = &cache_path {
+            cache.save(p);
+        }
         let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        r.disk_cache = cache;
         if r.scanned.is_none() {
             r.scanned = Some(found);
         }

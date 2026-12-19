@@ -15,6 +15,7 @@ impl HostWindow {
         std::ptr::null_mut()
     }
     pub fn raise(&self) {}
+    pub fn pump(&self) {}
     pub fn is_visible(&self) -> bool {
         false
     }

@@ -73,14 +73,7 @@ pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_blo
 
 /// [`create_instance`] for an engine that renders offline (`offline`) or in realtime: the plugin
 /// is told which before it is prepared ([`Plugin::set_offline`]).
-pub(crate) fn create_instance_for(
-    id: &str,
-    state: Option<&[u8]>,
-    sample_rate: f32,
-    max_block: usize,
-    ch: usize,
-    offline: bool,
-) -> Option<NewInstance> {
+pub fn create_instance_for(id: &str, state: Option<&[u8]>, sample_rate: f32, max_block: usize, ch: usize, offline: bool) -> Option<NewInstance> {
     let mut plugin = create_plugin(id)?;
     if offline {
         plugin.set_offline(true);

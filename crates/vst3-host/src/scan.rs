@@ -116,21 +116,29 @@ fn search_paths(
     v
 }
 
+/// True when `p` exists and is a readable directory on disk.
+pub fn is_valid_dir(p: &Path) -> bool {
+    p.is_dir()
+}
+
 /// True when the path names a VST3 plugin (`*.vst3`, case-insensitive).
 pub fn is_vst3_path(p: &Path) -> bool {
     p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("vst3"))
 }
 
 /// Recursively collects `.vst3` bundles and files under `dirs` (missing directories are skipped).
-/// A `.vst3` directory is a bundle and is not descended into. The result is sorted and deduplicated.
+/// A `.vst3` directory is a bundle and is not descended into. Symlink loops and duplicate canonical
+/// directories (such as `/usr/lib64/vst3` -> `/usr/lib/vst3`) are skipped. The result is sorted and
+/// deduplicated.
 pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     let mut budget = MAX_ENTRIES;
     for d in dirs {
         if is_vst3_path(d) && d.exists() {
             out.push(d.clone());
         } else {
-            walk(d, 0, &mut out, &mut budget);
+            walk(d, 0, &mut out, &mut visited, &mut budget);
         }
     }
     out.sort();
@@ -139,8 +147,13 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>, budget: &mut usize) {
     if depth > MAX_DEPTH || out.len() >= MAX_BUNDLES {
+        return;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir)
+        && !visited.insert(canon)
+    {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -155,7 +168,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
         if is_vst3_path(&p) {
             out.push(p);
         } else if md.is_dir() {
-            walk(&p, depth + 1, out, budget);
+            walk(&p, depth + 1, out, visited, budget);
         }
     }
 }
@@ -176,6 +189,10 @@ fn arch_dirs(os: Os) -> &'static [&'static str] {
         Os::Unix => {
             if cfg!(target_arch = "aarch64") {
                 &["aarch64-linux"]
+            } else if cfg!(target_arch = "riscv64") {
+                &["riscv64-linux"]
+            } else if cfg!(target_arch = "arm") {
+                &["armv7l-linux", "arm-linux"]
             } else if cfg!(target_arch = "x86") {
                 &["i386-linux"]
             } else {
@@ -183,6 +200,16 @@ fn arch_dirs(os: Os) -> &'static [&'static str] {
             }
         }
     }
+}
+
+/// Extracts `<key>CFBundleExecutable</key><string>...</string>` from a macOS XML `Info.plist`.
+fn plist_executable(bundle: &Path) -> Option<String> {
+    let plist = bundle.join("Contents/Info.plist");
+    let raw = std::fs::read_to_string(&plist).ok()?;
+    let after_key = raw.split("<key>CFBundleExecutable</key>").nth(1)?;
+    let after_open = after_key.split("<string>").nth(1)?;
+    let name = after_open.split("</string>").next()?.trim();
+    (!name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")).then(|| name.to_string())
 }
 
 /// The loadable binary of a plugin for this OS: a single-file `.vst3` itself, or inside a bundle
@@ -208,6 +235,14 @@ pub fn bundle_binary_for(os: Os, path: &Path) -> Option<PathBuf> {
     };
     for dir in arch_dirs(os) {
         let folder = path.join("Contents").join(dir);
+        if os == Os::MacOs
+            && let Some(exe_name) = plist_executable(path)
+        {
+            let from_plist = folder.join(exe_name);
+            if from_plist.is_file() {
+                return Some(from_plist);
+            }
+        }
         let mut named = folder.join(stem);
         if let Some(e) = ext {
             named.set_extension(e);
@@ -260,9 +295,11 @@ pub fn category_from_sub_categories<S: AsRef<str>>(subs: &[S]) -> Category {
     }
 }
 
-/// True when the sub-categories mark an instrument (`Instrument`, `Instrument|Synth`, …).
+/// True when the sub-categories mark an instrument (`Instrument`, `Instrument|Synth`, `Synth|Instrument`, …)
+/// without `Fx` as the primary category (`Fx|Instrument` is a MIDI-controlled effect).
 pub fn is_instrument<S: AsRef<str>>(subs: &[S]) -> bool {
-    subs.first().is_some_and(|f| f.as_ref().eq_ignore_ascii_case("Instrument"))
+    let fx_first = subs.first().is_some_and(|f| f.as_ref().eq_ignore_ascii_case("Fx"));
+    !fx_first && subs.iter().any(|f| f.as_ref().eq_ignore_ascii_case("Instrument"))
 }
 
 /// Largest `moduleinfo.json` read without loading the binary (hostile-input bound).
@@ -353,18 +390,54 @@ fn descriptor_from_json_class(
     })
 }
 
-/// Strips JSON5-style trailing commas (which Steinberg's `moduleinfotool` emits) outside strings.
+/// Strips JSON5-style comments (`//`, `/* */`) and trailing commas outside strings.
 fn sanitize_json5(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut no_comments = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_str = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            out.push(b);
+            no_comments.push(b);
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1]);
+                no_comments.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(no_comments.len());
+    i = 0;
+    in_str = false;
+    while i < no_comments.len() {
+        let b = no_comments[i];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && i + 1 < no_comments.len() {
+                out.push(no_comments[i + 1]);
                 i += 2;
                 continue;
             }
@@ -376,7 +449,7 @@ fn sanitize_json5(raw: &str) -> String {
             in_str = true;
             out.push(b);
             i += 1;
-        } else if b == b',' && next_non_ws(bytes, i + 1).is_some_and(|n| n == b'}' || n == b']') {
+        } else if b == b',' && next_non_ws(&no_comments, i + 1).is_some_and(|n| n == b'}' || n == b']') {
             i += 1;
         } else {
             out.push(b);

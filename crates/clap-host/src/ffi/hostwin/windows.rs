@@ -138,6 +138,8 @@ impl HostWindow {
         }
     }
 
+    pub fn pump(&self) {}
+
     pub fn is_visible(&self) -> bool {
         // SAFETY: a live window of this thread.
         self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0)

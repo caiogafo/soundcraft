@@ -1,17 +1,18 @@
 use super::module::tuid_bytes;
 use super::{
-    AtomicBool, Class, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IHostApplicationTrait, Interface, Mutex, Ordering, PoisonError,
-    c_void, sb, sv, write_c16,
+    AtomicBool, Class, ComWrapper, EDIT_CAP, FUnknown, IComponentHandler2Trait, IComponentHandlerTrait, IHostApplicationTrait,
+    IPlugInterfaceSupportTrait, Interface, Mutex, Ordering, PoisonError, c_void, sb, sv, write_c16,
 };
 
 // ---- host-side COM objects -----------------------------------------------------------------
 
-/// The host context handed to `initialize` (`IHostApplication`) and to the controller
-/// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, which
-/// writes them into the session, from where they reach the processor).
+/// The host context handed to `initialize` (`IHostApplication`, `IPlugInterfaceSupport`) and to
+/// the controller (`IComponentHandler`, `IComponentHandler2`: parameter edits and dirty state made
+/// in the plugin's editor are queued for the UI, which writes them into the session).
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     pub restart_requested: AtomicBool,
+    pub dirty: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
@@ -21,6 +22,7 @@ impl Default for HostContext {
         HostContext {
             latency_changed: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
         }
     }
@@ -34,10 +36,25 @@ impl HostContext {
         e.clear();
         out
     }
+
+    /// Pushes a parameter edit reported on the audio thread (non-blocking `try_lock`).
+    pub fn try_push_edit(&self, id: u32, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        if let Ok(mut e) = self.edits.try_lock() {
+            let v = value.clamp(0.0, 1.0);
+            if let Some(x) = e.iter_mut().find(|(i, _)| *i == id) {
+                x.1 = v;
+            } else if e.len() < EDIT_CAP {
+                e.push((id, v));
+            }
+        }
+    }
 }
 
 impl Class for HostContext {
-    type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sv::IComponentHandler2, sv::IPlugInterfaceSupport);
 }
 
 impl IHostApplicationTrait for HostContext {
@@ -106,6 +123,47 @@ impl IComponentHandlerTrait for HostContext {
         }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
+    }
+}
+
+impl IComponentHandler2Trait for HostContext {
+    unsafe fn setDirty(&self, state: sb::TBool) -> sb::tresult {
+        if state != 0 {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        sb::kResultOk
+    }
+
+    unsafe fn requestOpenEditor(&self, _name: sb::FIDString) -> sb::tresult {
+        sb::kResultOk
+    }
+
+    unsafe fn startGroupEdit(&self) -> sb::tresult {
+        sb::kResultOk
+    }
+
+    unsafe fn finishGroupEdit(&self) -> sb::tresult {
+        sb::kResultOk
+    }
+}
+
+impl IPlugInterfaceSupportTrait for HostContext {
+    unsafe fn isPlugInterfaceSupported(&self, iid: *const sb::TUID) -> sb::tresult {
+        // SAFETY: `iid` is a plugin-supplied pointer to a 16-byte TUID (or null, handled).
+        let Some(raw) = (unsafe { iid.as_ref() }) else { return sb::kInvalidArgument };
+        let id = tuid_bytes(raw);
+        let supported = [
+            sv::IComponent::IID,
+            sv::IAudioProcessor::IID,
+            sv::IEditController::IID,
+            sv::IConnectionPoint::IID,
+            sv::IMidiMapping::IID,
+            sv::IMessage::IID,
+            sv::IAttributeList::IID,
+            sb::IPlugView::IID,
+            sb::IPlugFrame::IID,
+        ];
+        if supported.contains(&id) { sb::kResultTrue } else { sb::kResultFalse }
     }
 }
 

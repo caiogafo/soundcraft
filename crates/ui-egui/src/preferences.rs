@@ -1,11 +1,14 @@
-//! SoundCraft / Setup › Preferences: the complete settings surface, including placeholders for features whose
-//! underlying behaviour does not exist yet. A placeholder is never interactive: enabling a row
-//! requires a real command and persistence policy first.
+//! SoundCraft / Setup › Preferences: interactive per-machine settings surface.
+//! Every control stages edits in [`PreferencesDraft`], cancels cleanly on Cancel/Escape,
+//! and applies via commands (`ui.theme`, `ui.language`, `ui.reduce_visual_effects`,
+//! `ui.undo_levels`, `ui.preference`, and wired `options.*` commands) on OK.
 
 use crate::SoundApp;
+use crate::localization::Language;
 use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
@@ -115,15 +118,37 @@ impl PreferencesPage {
     }
 }
 
+/// Per-machine preference values persisted inside `UiState` (`ui.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PreferenceValues {
+    pub bools: BTreeMap<String, bool>,
+    pub strings: BTreeMap<String, String>,
+}
+
+/// Stable persistence key for a preference control.
+pub(crate) fn pref_key(page: PreferencesPage, section: &str, label: &str) -> String {
+    format!("{}.{section}.{label}", page.label())
+}
+
 /// Values edited in the window before the user applies or cancels them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
+    language: Language,
+    insertion_follows_playback: bool,
+    loop_record: bool,
+    pref_values: PreferenceValues,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
+    language_edited: bool,
+    insertion_follows_playback_edited: bool,
+    loop_record_edited: bool,
+    edited_bool_keys: BTreeSet<String>,
+    edited_string_keys: BTreeSet<String>,
 }
 
 impl PreferencesDraft {
@@ -133,9 +158,18 @@ impl PreferencesDraft {
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
+            language: app.ui.language,
+            insertion_follows_playback: app.engine.session().edit.insertion_follows_playback,
+            loop_record: app.engine.session().edit.loop_record,
+            pref_values: app.ui.pref_values.clone(),
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
+            language_edited: false,
+            insertion_follows_playback_edited: false,
+            loop_record_edited: false,
+            edited_bool_keys: BTreeSet::new(),
+            edited_string_keys: BTreeSet::new(),
         }
     }
 
@@ -150,13 +184,45 @@ impl PreferencesDraft {
         if !self.undo_levels_edited {
             self.undo_levels = app.ui.undo_levels;
         }
+        if !self.language_edited {
+            self.language = app.ui.language;
+        }
+        if !self.insertion_follows_playback_edited {
+            self.insertion_follows_playback = app.engine.session().edit.insertion_follows_playback;
+        }
+        if !self.loop_record_edited {
+            self.loop_record = app.engine.session().edit.loop_record;
+        }
+        for (k, v) in &app.ui.pref_values.bools {
+            if !self.edited_bool_keys.contains(k) {
+                self.pref_values.bools.insert(k.clone(), *v);
+            }
+        }
+        for (k, v) in &app.ui.pref_values.strings {
+            if !self.edited_string_keys.contains(k) {
+                self.pref_values.strings.insert(k.clone(), v.clone());
+            }
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
-    fn remember_user_edits(&mut self, before: Self) {
+    fn remember_user_edits(&mut self, before: &Self) {
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
+        self.language_edited |= self.language != before.language;
+        self.insertion_follows_playback_edited |= self.insertion_follows_playback != before.insertion_follows_playback;
+        self.loop_record_edited |= self.loop_record != before.loop_record;
+        for (k, v) in &self.pref_values.bools {
+            if before.pref_values.bools.get(k) != Some(v) {
+                self.edited_bool_keys.insert(k.clone());
+            }
+        }
+        for (k, v) in &self.pref_values.strings {
+            if before.pref_values.strings.get(k) != Some(v) {
+                self.edited_string_keys.insert(k.clone());
+            }
+        }
     }
 }
 
@@ -177,7 +243,7 @@ impl PreferencesState {
     }
 }
 
-/// A declarative preference control, including disabled placeholders without a backend yet.
+/// A declarative preference control.
 #[derive(Clone, Copy)]
 enum Control {
     Check(&'static str),
@@ -186,9 +252,12 @@ enum Control {
     Value(&'static str, &'static str),
     Button(&'static str),
     Radios(&'static str, &'static [&'static str]),
+    Language,
     Theme,
     ReduceVisualEffects,
     UndoLevels,
+    InsertionFollowsPlayback,
+    LoopRecord,
 }
 
 impl Control {
@@ -201,9 +270,12 @@ impl Control {
             | Self::ChoiceOptions(label, _, _)
             | Self::Value(label, _)
             | Self::Radios(label, _) => label,
+            Self::Language => "Language",
             Self::Theme => "UI Theme",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
+            Self::InsertionFollowsPlayback => "Timeline Insertion and Play Start Follow Playback",
+            Self::LoopRecord => "Create New Playlists when Loop Recording",
         }
     }
 
@@ -216,6 +288,7 @@ impl Control {
                 format!("{} {} {}", both(label), both(value), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" "))
             }
             Self::Radios(label, values) => format!("{} {}", both(label), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" ")),
+            Self::Language => format!("{} English Português (Brasil)", both(self.label())),
             Self::ReduceVisualEffects => {
                 let modes = ReduceVisualEffects::ALL.map(|mode| both(mode.label())).join(" ");
                 format!("{} {modes}", both(self.label()))
@@ -243,7 +316,7 @@ const DISPLAY: &[Section] = &[
             Control::Choice("Organize Plugin Menus By", "Category & Manufacturer"),
             Control::Choice("Organize Track I/O Menus By", "Type"),
             Control::Check("Auto-Switch Input Language"),
-            Control::Choice("Language", "English"),
+            Control::Language,
             Control::Check("Default Automatic Naming to English"),
             Control::Theme,
             Control::ReduceVisualEffects,
@@ -287,7 +360,7 @@ const OPERATION: &[Section] = &[
     Section {
         title: "Transport",
         controls: &[
-            Control::Check("Timeline Insertion and Play Start Follow Playback"),
+            Control::InsertionFollowsPlayback,
             Control::Check("Edit Insertion Follows Scrub and Shuttle"),
             Control::Check("Audio During Fast Forward and Rewind"),
             Control::Check("Latch Fast Forward and Rewind"),
@@ -315,7 +388,7 @@ const OPERATION: &[Section] = &[
             Control::Check("Enable DSP Mode for Record-Armed or Input-Monitored Tracks"),
             Control::Check("Disable DSP Mode when Disabling Record and Input"),
             Control::Check("Console-Style Input Monitoring Indicators"),
-            Control::Check("Create New Playlists when Loop Recording"),
+            Control::LoopRecord,
             Control::Radios("Online Recording Starts", &["At Timecode Lock", "At Insertion or Selection"]),
             Control::Value("Destructive Punch File Length", "25 minutes"),
         ],
@@ -711,12 +784,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
 
-    let mut draft = app.preferences.draft.unwrap_or_else(|| PreferencesDraft::from_live(app));
+    let mut draft = app.preferences.draft.take().unwrap_or_else(|| PreferencesDraft::from_live(app));
     draft.sync_unedited_from_live(app);
-    let draft_before_ui = draft;
+    let draft_before_ui = draft.clone();
     let mut search = std::mem::take(&mut app.preferences.search);
     let mut page = app.ui.preferences_page;
     let mut action = None;
+    let mut clicked_button: Option<&'static str> = None;
     select_page_from_keyboard(ctx, &mut page);
     // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
     // ownership before drawing so Enter in Search cannot also apply and close the window.
@@ -763,6 +837,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         tabs(ui, &mut page, &search);
         ui.separator();
 
+        let mut plugin_action: Option<PluginPrefAction> = None;
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
@@ -773,9 +848,25 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .max_height(body_height)
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
-                .show(ui, |ui| page_body(ui, page, &search, &mut draft));
+                .show(ui, |ui| {
+                    let mut rctx = RenderCtx { page, search: &search, draft: &mut draft, clicked_button: &mut clicked_button };
+                    page_body(ui, &mut rctx);
+                    if page == PreferencesPage::Processing {
+                        plugin_action = third_party_plugins_section(ui, &app.ui.custom_plugin_dirs, &search);
+                    }
+                });
         } else {
-            page_body(ui, page, &search, &mut draft);
+            let mut rctx = RenderCtx { page, search: &search, draft: &mut draft, clicked_button: &mut clicked_button };
+            page_body(ui, &mut rctx);
+            if page == PreferencesPage::Processing {
+                plugin_action = third_party_plugins_section(ui, &app.ui.custom_plugin_dirs, &search);
+            }
+        }
+        if let Some(act) = plugin_action {
+            handle_plugin_pref_action(app, act);
+        }
+        if let Some(btn) = clicked_button {
+            handle_pref_button(app, &mut draft, btn);
         }
         let used_height = ui.cursor().top() - body_top;
         ui.add_space((body_height - used_height).max(0.0));
@@ -797,7 +888,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
         }
     }
-    draft.remember_user_edits(draft_before_ui);
+    draft.remember_user_edits(&draft_before_ui);
     app.preferences.popup_open = ctx.any_popup_open();
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) && !popup_was_open {
@@ -811,9 +902,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     match action {
         Some(Action::Apply) => {
-            let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
-            let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
-            let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
+            apply_draft(app, &draft);
             open = false;
             app.preferences.discard_draft();
         }
@@ -855,42 +944,99 @@ fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str) {
     });
 }
 
+struct RenderCtx<'a> {
+    page: PreferencesPage,
+    search: &'a str,
+    draft: &'a mut PreferencesDraft,
+    clicked_button: &'a mut Option<&'static str>,
+}
+
+fn apply_draft(app: &mut SoundApp, draft: &PreferencesDraft) {
+    let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
+    let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
+    let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
+    if draft.language_edited {
+        let _ = app.run("ui.language", json!({"language": draft.language.id()}));
+    }
+    if draft.insertion_follows_playback_edited {
+        let _ = app.run("options.insertion_follows_playback", json!({"value": draft.insertion_follows_playback}));
+    }
+    if draft.loop_record_edited {
+        let _ = app.run("options.loop_record", json!({"value": draft.loop_record}));
+    }
+    for key in &draft.edited_bool_keys {
+        if let Some(&val) = draft.pref_values.bools.get(key) {
+            let _ = app.run("ui.preference", json!({"key": key, "bool": val}));
+        }
+    }
+    for key in &draft.edited_string_keys {
+        if let Some(val) = draft.pref_values.strings.get(key) {
+            let _ = app.run("ui.preference", json!({"key": key, "string": val}));
+        }
+    }
+    app.recent_changed = true;
+}
+
+fn handle_pref_button(app: &mut SoundApp, draft: &mut PreferencesDraft, label: &'static str) {
+    if label == "Reset Advanced Meter Settings" {
+        let prefix = "Metering.Advanced Meter Type Settings.";
+        draft.pref_values.strings.retain(|k, _| !k.starts_with(prefix));
+        app.ui.pref_values.strings.retain(|k, _| !k.starts_with(prefix));
+        app.ui.status = crate::localization::text("Advanced meter settings reset to defaults").into();
+        return;
+    }
+    if label.starts_with("Change ")
+        && let Some(pick) = &app.services.pick_folder
+    {
+        let start = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        if let Some(dir) = pick(&start) {
+            let key = pref_key(PreferencesPage::Operation, "User Media and Settings Location", label);
+            let path_str = dir.to_string_lossy().into_owned();
+            draft.pref_values.strings.insert(key.clone(), path_str.clone());
+            draft.edited_string_keys.insert(key);
+            app.ui.status = path_str;
+        }
+        return;
+    }
+    app.ui.status = crate::localization::text(label).into();
+}
+
 /// Draws one page using its standard two-column section layout.
-fn page_body(ui: &mut egui::Ui, page: PreferencesPage, search: &str, draft: &mut PreferencesDraft) {
-    if page == PreferencesPage::Mixing {
-        mixing_page_body(ui, search, draft);
+fn page_body(ui: &mut egui::Ui, rctx: &mut RenderCtx<'_>) {
+    if rctx.page == PreferencesPage::Mixing {
+        mixing_page_body(ui, rctx);
         return;
     }
 
-    let sections = page.sections();
+    let sections = rctx.page.sections();
     ui.columns(2, |columns| {
         for (index, section) in sections.iter().enumerate() {
             let column = index % 2;
-            section_ui(&mut columns[column], page, *section, search, draft);
+            section_ui(&mut columns[column], *section, rctx);
             columns[column].add_space(6.0);
         }
     });
 }
 
 /// Draws the Mixing page whose larger sections use explicit column splits.
-fn mixing_page_body(ui: &mut egui::Ui, search: &str, draft: &mut PreferencesDraft) {
+fn mixing_page_body(ui: &mut egui::Ui, rctx: &mut RenderCtx<'_>) {
     ui.columns(2, |columns| {
-        section_ui(&mut columns[0], PreferencesPage::Mixing, MIXING[0], search, draft);
-        section_ui(&mut columns[1], PreferencesPage::Mixing, MIXING[1], search, draft);
+        section_ui(&mut columns[0], MIXING[0], rctx);
+        section_ui(&mut columns[1], MIXING[1], rctx);
     });
     ui.add_space(6.0);
-    section_ui_columns(ui, PreferencesPage::Mixing, MIXING[2], 11, search, draft);
+    section_ui_columns(ui, MIXING[2], 11, rctx);
     ui.add_space(6.0);
-    section_ui_columns(ui, PreferencesPage::Mixing, MIXING[3], 1, search, draft);
+    section_ui_columns(ui, MIXING[3], 1, rctx);
     ui.add_space(6.0);
-    section_ui_columns(ui, PreferencesPage::Mixing, MIXING[4], 5, search, draft);
+    section_ui_columns(ui, MIXING[4], 5, rctx);
 }
 
 /// Draws every control in one section inside its shared frame.
-fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, draft: &mut PreferencesDraft) {
-    section_frame(ui, section, search, |ui| {
+fn section_ui(ui: &mut egui::Ui, section: Section, rctx: &mut RenderCtx<'_>) {
+    section_frame(ui, section, rctx.search, |ui| {
         for (index, control) in section.controls.iter().copied().enumerate() {
-            control_ui(ui, page, section.title, index, control, search, draft);
+            control_ui(ui, section.title, index, control, rctx);
         }
     });
 }
@@ -916,92 +1062,178 @@ fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents
 }
 
 /// Draws one long section in two columns at a stable catalog index.
-fn section_ui_columns(ui: &mut egui::Ui, page: PreferencesPage, section: Section, split_at: usize, search: &str, draft: &mut PreferencesDraft) {
-    section_frame(ui, section, search, |ui| {
+fn section_ui_columns(ui: &mut egui::Ui, section: Section, split_at: usize, rctx: &mut RenderCtx<'_>) {
+    section_frame(ui, section, rctx.search, |ui| {
         let split_at = split_at.min(section.controls.len());
         ui.columns(2, |columns| {
             for (index, control) in section.controls[..split_at].iter().copied().enumerate() {
-                control_ui(&mut columns[0], page, section.title, index, control, search, draft);
+                control_ui(&mut columns[0], section.title, index, control, rctx);
             }
             for (offset, control) in section.controls[split_at..].iter().copied().enumerate() {
-                control_ui(&mut columns[1], page, section.title, split_at + offset, control, search, draft);
+                control_ui(&mut columns[1], section.title, split_at + offset, control, rctx);
             }
         });
     });
 }
 
-/// Draws an implemented control or a disabled placeholder for unavailable behavior.
-fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: usize, control: Control, search: &str, draft: &mut PreferencesDraft) {
+/// Selectable choices for single-default `Control::Choice` controls.
+fn choice_options(label: &'static str, default_value: &'static str) -> &'static [&'static str] {
+    match label {
+        "Organize Plugin Menus By" => &["Category & Manufacturer", "Category", "Manufacturer", "Flat List"],
+        "Organize Track I/O Menus By" => &["Type", "Width", "Flat List"],
+        "Default Track Color Coding" => &["Track Type", "Track Color", "None"],
+        "Default Clip Color Coding" => &["Track Color", "Track Type", "None"],
+        "Original Track Height While Pinned" => &["Micro", "Mini", "Small", "Medium", "Large"],
+        "Back/Forward Time Scale" => &["Bars|Beats", "Min:Sec", "Timecode", "Samples"],
+        "Record Enable Buttons" => &["Latch Audio Tracks", "Cancel Previous on Audio Tracks"],
+        "Play Start Latency" => &["1 — Shortest", "2", "3", "4 — Longest"],
+        "Slewing" => &["Disabled While Looping", "Always Enabled", "Always Disabled"],
+        "Number Keys 1–5 Control" => &["Zoom Presets", "Edit Tools"],
+        "Double-Clicking an Audio Clip Opens" => &["Name Dialog", "Clip Effects", "None"],
+        "Smart Tool Fade Adjustment" => &["Always On", "Only Over Fades", "Off"],
+        "Add New Playlists" => &["At Bottom", "At Top"],
+        "Vertical MIDI Zoom" | "Horizontal Zoom" => &["Selection", "Last Used", "No Change"],
+        "Track Height" => &["Fit to Window", "Large", "Medium", "No Change"],
+        "Track View" => &["No Change", "Waveform", "Volume", "Notes"],
+        "Default EQ" => &["None", "EQ7", "EQ3"],
+        "Default Dynamics" => &["None", "Compressor", "Limiter", "Gate"],
+        "Default EQ Insert Slot" | "Default Dynamics Insert Slot" | "EQ and Dynamics Cycling Starts at Insert" => &["None", "A", "B", "C", "D", "E"],
+        "Degree of Thinning" => &["None", "Some", "More", "Most"],
+        "Time Mode" => &["Samples", "Milliseconds"],
+        "New Session Fold Down" | "Current Session Fold Down" => &["Modern", "Classic"],
+        "New Session 5.x to 7.x/9.x" | "Current Session 5.x to 7.x/9.x" => &["Direct to Rear Surrounds", "Split to Side and Rear"],
+        "New Session 7.x/9.x to 5.x" | "Current Session 7.x/9.x to 5.x" => &["Downmix to Surrounds", "Rear Only"],
+        "Meter Type" => METER_TYPES,
+        "Processor" => &["Time Stretch", "X-Form", "Elastic Audio"],
+        "Default Settings" => &["Factory Default", "Voice / Dialogue", "Music"],
+        "Sample Rate Conversion Quality" => &["Low", "Good", "Better", "Highest"],
+        "Default Plugin" => &["Polyphonic", "Rhythmic", "Monophonic", "Varispeed", "X-Form"],
+        "Parallel Task Optimization" => &["Low", "Normal", "High"],
+        "Double-Clicking a MIDI Clip Opens" => &["Docked MIDI Editor", "Floating MIDI Editor", "Score Editor"],
+        "MIDI Merge Release Mode" => &["Latch Until Next Event", "Cancel on Stop"],
+        "Lock File Extension" => &[".lock", ".lck"],
+        "Controlled Device Type" => &["Non-Linear Device", "Linear Transport"],
+        _ => match default_value {
+            "English" => &["English", "Português (Brasil)"],
+            _ => &["None"],
+        },
+    }
+}
+
+/// Draws an interactive preference control backed by `PreferencesDraft`.
+fn control_ui(ui: &mut egui::Ui, section: &str, index: usize, control: Control, rctx: &mut RenderCtx<'_>) {
     let t = Tokens::current();
-    let hit = text_matches(&control.search_text(), search);
+    let hit = text_matches(&control.search_text(), rctx.search);
     let label = |text: &'static str| {
         let text = crate::localization::text(text);
-        if !search.is_empty() && hit { RichText::new(text).color(t.meter_yellow) } else { RichText::new(text) }
+        if !rctx.search.is_empty() && hit { RichText::new(text).color(t.meter_yellow) } else { RichText::new(text) }
     };
-    let id = ("preference", page, section, index);
+    let id = ("preference", rctx.page, section, index);
     match control {
+        Control::Language => {
+            craft_ui::ComboBox::new(id, label("Language")).selected_text(crate::localization::text(rctx.draft.language.native_name())).show_ui(
+                ui,
+                |ui| {
+                    for lang in Language::ALL {
+                        ui.selectable_value(&mut rctx.draft.language, lang, crate::localization::text(lang.native_name()));
+                    }
+                },
+            );
+        }
         Control::Theme => {
-            craft_ui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
+            craft_ui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(rctx.draft.theme.label())).show_ui(ui, |ui| {
                 for mode in ThemeMode::ALL {
-                    ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
+                    ui.selectable_value(&mut rctx.draft.theme, mode, crate::localization::text(mode.label()));
                 }
             });
         }
         Control::ReduceVisualEffects => {
             craft_ui::ComboBox::new(id, label("Reduce Visual Effects"))
-                .selected_text(crate::localization::text(draft.reduce_visual_effects.label()))
+                .selected_text(crate::localization::text(rctx.draft.reduce_visual_effects.label()))
                 .show_ui(ui, |ui| {
                     for mode in ReduceVisualEffects::ALL {
-                        ui.selectable_value(&mut draft.reduce_visual_effects, mode, crate::localization::text(mode.label()));
+                        ui.selectable_value(&mut rctx.draft.reduce_visual_effects, mode, crate::localization::text(mode.label()));
                     }
                 });
         }
         Control::UndoLevels => {
             ui.horizontal(|ui| {
                 ui.label(label("Levels of Undo"));
-                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64));
+                ui.add(egui::DragValue::new(&mut rctx.draft.undo_levels).range(1..=64));
             });
         }
+        Control::InsertionFollowsPlayback => {
+            ui.checkbox(&mut rctx.draft.insertion_follows_playback, label(control.label()));
+        }
+        Control::LoopRecord => {
+            ui.checkbox(&mut rctx.draft.loop_record, label(control.label()));
+        }
         Control::Check(text) => {
-            let mut value = false;
-            ui.add_enabled(false, egui::Checkbox::new(&mut value, label(text)))
-                .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+            let key = pref_key(rctx.page, section, text);
+            let mut val = rctx.draft.pref_values.bools.get(&key).copied().unwrap_or(false);
+            if ui.checkbox(&mut val, label(text)).changed() {
+                rctx.draft.pref_values.bools.insert(key, val);
+            }
         }
-        Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
-            ui.add_enabled_ui(false, |ui| {
-                craft_ui::ComboBox::new(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
-            })
-            .response
-            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::Choice(text, default_value) => {
+            let options = choice_options(text, default_value);
+            choice_control_ui(ui, id, label(text), pref_key(rctx.page, section, text), default_value, options, rctx.draft);
         }
-        Control::Value(text, value) => {
-            ui.add_enabled_ui(false, |ui| {
-                ui.horizontal(|ui| {
-                    let caption = ui.label(label(text));
-                    let mut shown = crate::localization::text(value).to_string();
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0)).labelled_by(caption.id);
-                });
-            })
-            .response
-            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::ChoiceOptions(text, default_value, values) => {
+            choice_control_ui(ui, id, label(text), pref_key(rctx.page, section, text), default_value, values, rctx.draft);
+        }
+        Control::Value(text, default_value) => {
+            let key = pref_key(rctx.page, section, text);
+            let mut shown = rctx.draft.pref_values.strings.get(&key).cloned().unwrap_or_else(|| default_value.to_string());
+            ui.horizontal(|ui| {
+                let caption = ui.label(label(text));
+                if ui.add(egui::TextEdit::singleline(&mut shown).desired_width(110.0)).labelled_by(caption.id).changed() {
+                    rctx.draft.pref_values.strings.insert(key, shown);
+                }
+            });
         }
         Control::Button(text) => {
-            ui.add_enabled(false, egui::Button::new(label(text)))
-                .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+            if ui.button(label(text)).clicked() {
+                *rctx.clicked_button = Some(text);
+            }
         }
         Control::Radios(text, values) => {
-            ui.add_enabled_ui(false, |ui| {
-                ui.label(label(text));
-                let mut selected = 0usize;
-                ui.indent(id, |ui| {
-                    for (value_index, value) in values.iter().enumerate() {
-                        ui.radio_value(&mut selected, value_index, crate::localization::text(value));
+            let key = pref_key(rctx.page, section, text);
+            let default_v = values.first().copied().unwrap_or_default();
+            let current = rctx.draft.pref_values.strings.get(&key).map(String::as_str).unwrap_or(default_v);
+            let mut selected = values.iter().position(|v| *v == current).unwrap_or(0);
+            ui.label(label(text));
+            ui.indent(id, |ui| {
+                for (value_index, value) in values.iter().enumerate() {
+                    if ui.radio_value(&mut selected, value_index, crate::localization::text(value)).changed() {
+                        rctx.draft.pref_values.strings.insert(key.clone(), (*value).to_string());
                     }
-                });
-            })
-            .response
-            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+                }
+            });
         }
+    }
+}
+
+fn choice_control_ui(
+    ui: &mut egui::Ui,
+    id: (&str, PreferencesPage, &str, usize),
+    label: RichText,
+    key: String,
+    default_value: &'static str,
+    options: &'static [&'static str],
+    draft: &mut PreferencesDraft,
+) {
+    let current = draft.pref_values.strings.get(&key).cloned().unwrap_or_else(|| default_value.to_string());
+    let mut chosen = current.clone();
+    craft_ui::ComboBox::new(id, label).selected_text(crate::localization::text(&current)).show_ui(ui, |ui| {
+        for &opt in options {
+            if ui.selectable_label(chosen == opt, crate::localization::text(opt)).clicked() {
+                chosen = opt.to_string();
+            }
+        }
+    });
+    if chosen != current {
+        draft.pref_values.strings.insert(key, chosen);
     }
 }
 
@@ -1050,6 +1282,94 @@ fn text_matches(text: &str, search: &str) -> bool {
     }
     let text = text.to_lowercase();
     search.split_whitespace().all(|term| text.contains(&term.to_lowercase()))
+}
+
+enum PluginPrefAction {
+    AddFolder,
+    RemoveFolder(String),
+    Rescan { clear_quarantine: bool },
+}
+
+fn third_party_plugins_section(ui: &mut egui::Ui, custom_dirs: &[String], search: &str) -> Option<PluginPrefAction> {
+    let mut action = None;
+    let t = Tokens::current();
+    let title = "Third-Party Plugins (VST3 / CLAP / AU)";
+    let hit = text_matches(&bilingual(title), search) || text_matches("vst3 clap au plugin folder rescan quarantine", search);
+    let stroke = if !search.is_empty() && hit { Stroke::new(1.5, t.meter_yellow) } else { Stroke::new(1.0, t.border) };
+    ui.add_space(6.0);
+    egui::Frame::new().fill(t.panel_bg2).stroke(stroke).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        ui.set_min_width((ui.available_width() - 12.0).max(280.0));
+        egui::Frame::new().fill(t.toolbar_group).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+            let label = if !search.is_empty() && hit {
+                RichText::new(crate::localization::text(title)).strong().color(t.meter_yellow)
+            } else {
+                RichText::new(crate::localization::text(title)).strong()
+            };
+            ui.label(label);
+        });
+        ui.add_space(4.0);
+        let vst3_n = soundcraft_vst3_host::cached().map_or(0, |v| v.len());
+        let clap_n = soundcraft_clap_host::cached().map_or(0, |v| v.len());
+        let au_n = if cfg!(target_os = "macos") { soundcraft_au_host::scan().len() } else { 0 };
+        let quar_n = soundcraft_vst3_host::quarantined().len() + soundcraft_clap_host::quarantined().len();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("VST3: {vst3_n}  ·  CLAP: {clap_n}"));
+            if cfg!(target_os = "macos") {
+                ui.label(format!("·  AU: {au_n}"));
+            }
+            if quar_n > 0 {
+                ui.label(RichText::new(format!("·  Quarantined: {quar_n}")).color(t.meter_yellow));
+            }
+            if ui.small_button(crate::localization::text("Add Folder…")).clicked() {
+                action = Some(PluginPrefAction::AddFolder);
+            }
+            if ui.small_button(crate::localization::text("Rescan Plugins")).clicked() {
+                action = Some(PluginPrefAction::Rescan { clear_quarantine: false });
+            }
+            if quar_n > 0 && ui.small_button(crate::localization::text("Clear Quarantine & Rescan")).clicked() {
+                action = Some(PluginPrefAction::Rescan { clear_quarantine: true });
+            }
+        });
+        if !custom_dirs.is_empty() {
+            ui.add_space(3.0);
+            for dir in custom_dirs {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(dir).monospace().small().color(t.text_dim));
+                    if ui.small_button(crate::localization::text("Remove")).clicked() {
+                        action = Some(PluginPrefAction::RemoveFolder(dir.clone()));
+                    }
+                });
+            }
+        }
+    });
+    action
+}
+
+fn handle_plugin_pref_action(app: &mut SoundApp, action: PluginPrefAction) {
+    match action {
+        PluginPrefAction::AddFolder => {
+            if let Some(pick) = &app.services.pick_folder {
+                let start = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                if let Some(dir) = pick(&start) {
+                    let s = dir.to_string_lossy().into_owned();
+                    if app.run("engine.plugin_dirs", json!({"add": s})).is_ok() {
+                        if !app.ui.custom_plugin_dirs.contains(&s) {
+                            app.ui.custom_plugin_dirs.push(s);
+                        }
+                        app.recent_changed = true;
+                    }
+                }
+            }
+        }
+        PluginPrefAction::RemoveFolder(dir) => {
+            let _ = app.run("engine.plugin_dirs", json!({"remove": dir}));
+            app.ui.custom_plugin_dirs.retain(|d| d != &dir);
+            app.recent_changed = true;
+        }
+        PluginPrefAction::Rescan { clear_quarantine } => {
+            let _ = app.run("engine.rescan_plugins", json!({"clear_quarantine": clear_quarantine}));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1167,9 +1487,9 @@ mod tests {
     fn draft_sync_preserves_only_user_edited_fields() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         let mut draft = PreferencesDraft::from_live(&app);
-        let before = draft;
+        let before = draft.clone();
         draft.theme = ThemeMode::Light;
-        draft.remember_user_edits(before);
+        draft.remember_user_edits(&before);
 
         app.ui.theme = ThemeMode::System;
         app.ui.reduce_visual_effects = ReduceVisualEffects::Always;
@@ -1209,7 +1529,7 @@ mod tests {
         draft.theme = ThemeMode::Light;
         draft.reduce_visual_effects = ReduceVisualEffects::Always;
         draft.undo_levels = 1;
-        app.preferences.draft = Some(draft);
+        app.preferences.draft = Some(draft.clone());
 
         assert_eq!(app.run("setup.preferences", json!({})), Ok(json!({"value": false})));
         assert!(app.preferences.draft.is_none());
@@ -1306,7 +1626,7 @@ mod tests {
                 assert_eq!(app.preferences.popup_open, open);
                 assert_eq!(app.preferences.search, if open { "current draft" } else { "" });
                 if open {
-                    let draft = app.preferences.draft.unwrap();
+                    let draft = app.preferences.draft.as_ref().unwrap();
                     assert_eq!(draft.theme, ThemeMode::Dark);
                     assert!(draft.theme_edited);
                     assert_eq!(draft.reduce_visual_effects, ReduceVisualEffects::Always);
@@ -1452,5 +1772,28 @@ mod tests {
         assert!(!page_modifiers(command, false));
         assert!(page_modifiers(off_mac_control, false));
         assert!(!page_modifiers(off_mac_control, true));
+    }
+
+    /// Checkbox, choice, value and language edits apply on OK and persist via `ui.preference`.
+    #[test]
+    fn interactive_preferences_apply_and_persist_through_commands() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        let mut draft = PreferencesDraft::from_live(&app);
+        let before = draft.clone();
+        let tip_key = pref_key(PreferencesPage::Display, "Basics", "Function Tool Tips");
+        let len_key = pref_key(PreferencesPage::Display, "Basics", "Edit Window Default Length");
+        draft.language = Language::PortugueseBrazil;
+        draft.insertion_follows_playback = true;
+        draft.pref_values.bools.insert(tip_key.clone(), true);
+        draft.pref_values.strings.insert(len_key.clone(), "01:00:00:00".into());
+        draft.remember_user_edits(&before);
+
+        apply_draft(&mut app, &draft);
+
+        assert_eq!(app.ui.language, Language::PortugueseBrazil);
+        assert!(app.engine.session().edit.insertion_follows_playback);
+        assert_eq!(app.ui.pref_values.bools.get(&tip_key), Some(&true));
+        assert_eq!(app.ui.pref_values.strings.get(&len_key).map(String::as_str), Some("01:00:00:00"));
+        assert_eq!(app.run("ui.preference", json!({"key": tip_key})).unwrap()["bool"], json!(true));
     }
 }

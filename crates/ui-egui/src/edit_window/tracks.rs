@@ -211,15 +211,66 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
     for (slot, ins) in track.mixer.inserts.iter().enumerate() {
         let Some(ins) = ins else { continue };
-        let Some(info) = soundcraft_dsp::plugin_info(&ins.plugin) else { continue };
+        let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { continue };
         ui.menu_button(info.name, |ui| {
-            for p in info.params {
-                let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
-                if ui.button(p.name).clicked() {
-                    let _ = app.run("track.view", json!({"track": id, "view": v}));
+            let max_h = (ui.ctx().content_rect().height() - 120.0).max(160.0);
+            egui::ScrollArea::vertical().id_salt(("auto-params", id, slot)).max_height(max_h).show(ui, |ui| {
+                for p in info.params {
+                    let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
+                    if ui.button(p.name).clicked() {
+                        let _ = app.run("track.view", json!({"track": id, "view": v}));
+                    }
                 }
-            }
+            });
         });
+    }
+}
+
+struct TrackMenuState {
+    all_inactive: bool,
+    all_hidden: bool,
+    all_frozen: bool,
+    any_multichannel: bool,
+    any_processable: bool,
+    offline_sources: Vec<u64>,
+    folder_state: Option<bool>,
+    same_height: Option<TrackHeight>,
+    same_format: Option<&'static str>,
+    same_color: Option<[u8; 3]>,
+}
+
+fn track_menu_state(s: &soundcraft_model::Session, id: TrackId, selection: &[u64]) -> TrackMenuState {
+    let targets: Vec<&soundcraft_model::Track> = selection.iter().filter_map(|&t| s.track(TrackId(t))).collect();
+    let all_inactive = !targets.is_empty() && targets.iter().all(|t| t.inactive);
+    let all_hidden = !targets.is_empty() && targets.iter().all(|t| t.hidden);
+    let all_frozen = !targets.is_empty() && targets.iter().all(|t| t.frozen);
+    let any_multichannel = targets.iter().any(|t| t.format.channels() > 1);
+    let any_processable = targets
+        .iter()
+        .any(|t| !matches!(t.kind, soundcraft_model::TrackKind::Master | soundcraft_model::TrackKind::Vca | soundcraft_model::TrackKind::Video));
+    let mut offline_sources = Vec::new();
+    for t in targets.iter().filter(|t| !t.inactive) {
+        for src in t.playlists.iter().flat_map(|pl| pl.clips.iter()).filter_map(|c| c.source()) {
+            if !s.pool.contains(src) && !offline_sources.contains(&src.0) {
+                offline_sources.push(src.0);
+            }
+        }
+    }
+    let folder_state = s.track(id).filter(|t| t.is_folder()).map(|t| t.folder_open);
+    let same_height = targets.first().map(|t| t.height).filter(|&h| targets.iter().all(|t| t.height == h));
+    let same_format = targets.first().map(|t| t.format.label()).filter(|&f| targets.iter().all(|t| t.format.label() == f));
+    let same_color = targets.first().map(|t| t.color).filter(|&c| targets.iter().all(|t| t.color == c));
+    TrackMenuState {
+        all_inactive,
+        all_hidden,
+        all_frozen,
+        any_multichannel,
+        any_processable,
+        offline_sources,
+        folder_state,
+        same_height,
+        same_format,
+        same_color,
     }
 }
 
@@ -231,34 +282,53 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         return;
     }
     ui.separator();
-    let is_inactive = app.engine.session().track(id).is_some_and(|t| t.inactive);
-    let items: [(&str, &str); 11] = [
-        ("Rename...", "ui.rename_track"),
-        ("Duplicate...", "track.duplicate"),
-        (if is_inactive { "Make Active" } else { "Make Inactive" }, "track.make_inactive"),
-        ("Hide", "track.hide"),
-        ("Hide and Make Inactive", "track.hide_and_make_inactive"),
-        ("Delete", "track.delete"),
-        ("Split into Mono", "track.split_into_mono"),
-        ("Commit...", "track.commit"),
-        ("Freeze", "track.freeze"),
-        ("Move to New Folder...", "track.move_to_new_folder"),
-        ("Group...", "track.group"),
-    ];
     let selection: Vec<u64> = {
         let selected = &app.engine.session().edit.selected_tracks;
         if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
     };
-    for (label, cmd) in items {
-        if ui.button(crate::localization::text(label)).clicked() {
+    let st = track_menu_state(app.engine.session(), id, &selection);
+    let items: [(&str, &str, bool); 11] = [
+        ("Rename...", "ui.rename_track", true),
+        ("Duplicate...", "track.duplicate", true),
+        (if st.all_inactive { "Make Active" } else { "Make Inactive" }, "track.make_inactive", true),
+        (if st.all_hidden { "Show" } else { "Hide" }, "track.hide", true),
+        (if st.all_hidden { "Show and Make Active" } else { "Hide and Make Inactive" }, "track.hide_and_make_inactive", true),
+        ("Delete", "track.delete", true),
+        ("Split into Mono", "track.split_into_mono", st.any_multichannel),
+        ("Commit...", "track.commit", !st.all_inactive && st.any_processable),
+        (if st.all_frozen { "Unfreeze" } else { "Freeze" }, "track.freeze", !st.all_inactive && st.any_processable),
+        ("Move to New Folder...", "track.move_to_new_folder", true),
+        ("Group...", "track.group", true),
+    ];
+    if !st.offline_sources.is_empty() && ui.button(crate::localization::text("Load Audio (RAM)")).clicked() {
+        for src in st.offline_sources {
+            let _ = app.run("session.load_offline", json!({"source": src}));
+        }
+        ui.close();
+        return;
+    }
+    if let Some(open) = st.folder_state
+        && ui.button(crate::localization::text(if open { "Close Folder" } else { "Open Folder" })).clicked()
+    {
+        let _ = app.run("track.folder_toggle", json!({"track": tid, "open": !open}));
+        ui.close();
+        return;
+    }
+    for (label, cmd, enabled) in items {
+        if ui.add_enabled(enabled, egui::Button::new(crate::localization::text(label))).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }
+            ui.close();
         }
     }
+    track_context_submenus(app, ui, id, &selection, &st);
+}
+
+fn track_context_submenus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, selection: &[u64], st: &TrackMenuState) {
     let folders: Vec<(u64, String)> = app
         .engine
         .session()
@@ -272,6 +342,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             for (folder, name) in &folders {
                 if ui.button(name).clicked() {
                     let _ = app.run("track.move_to_folder", json!({"tracks": selection, "folder": folder}));
+                    ui.close();
                 }
             }
         });
@@ -280,28 +351,33 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         && ui.button(crate::localization::text("Remove from Folder")).clicked()
     {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
+        ui.close();
     }
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
+        ui.close();
     }
     if ui.button(crate::localization::text("Save Track Preset...")).clicked() {
         let _ = app.dialogs.open_for_command(&app.engine, "track.save_preset");
+        ui.close();
     }
     ui.separator();
     ui.menu_button(crate::localization::text("Track Height"), |ui| {
         for h in TrackHeight::ALL {
-            if ui.button(crate::localization::text(h.label())).clicked() {
+            if ui.selectable_label(st.same_height == Some(h), crate::localization::text(h.label())).clicked() {
                 let own: Vec<TrackId> = selection.iter().map(|&t| TrackId(t)).collect();
                 let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
                 let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));
+                ui.close();
             }
         }
     });
     ui.menu_button(crate::localization::text("Change Track Width"), |ui| {
         for format in ["Mono", "Stereo", "LCR", "Quad", "LCRS", "5.0", "5.1", "7.1", "7.1.2", "7.1.4"] {
-            if ui.button(crate::localization::text(format)).clicked() {
+            if ui.selectable_label(st.same_format == Some(format), crate::localization::text(format)).clicked() {
                 let _ = app.run("track.change_width", json!({"tracks": selection, "format": format}));
+                ui.close();
             }
         }
     });
@@ -309,8 +385,12 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());
             ui.painter().rect_filled(r, 2.0, rgb(*c));
+            if st.same_color == Some(*c) {
+                ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Inside);
+            }
             if resp.clicked() {
                 let _ = app.run("track.color", json!({"tracks": selection, "color": i}));
+                ui.close();
             }
         }
     });

@@ -45,6 +45,7 @@ pub(crate) struct Strip {
     pub(crate) chase: bool,
     pub(crate) muted: bool,
     pub(crate) gr: f32,
+    pub(crate) slot_gr: [f32; super::meter::METER_INSERT_SLOTS],
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
@@ -143,6 +144,7 @@ impl Strip {
             chase: true,
             muted: false,
             gr: 0.0,
+            slot_gr: [0.0; crate::meter::METER_INSERT_SLOTS],
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
             latency: 0,
@@ -330,10 +332,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, blk: Block, tran
     }
 }
 
-/// Run the active inserts in order; records their latency and the first gain reduction.
+/// Run the active inserts in order; records their latency and per-slot gain reduction.
 fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
     let mut gr = 0.0f32;
+    strip.slot_gr = [0.0; super::meter::METER_INSERT_SLOTS];
     let mut latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
@@ -348,8 +351,12 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) 
             continue;
         }
         latency = latency.saturating_add(slot.plugin.latency());
+        let sgr = slot.plugin.gain_reduction_db();
+        if let Some(dst) = strip.slot_gr.get_mut(i) {
+            *dst = sgr;
+        }
         if gr == 0.0 {
-            gr = slot.plugin.gain_reduction_db();
+            gr = sgr;
         }
     }
     strip.gr = gr;

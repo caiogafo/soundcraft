@@ -29,12 +29,15 @@ pub struct ClapPlugin {
     info: &'static PluginInfo,
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
+    /// Plugin-provided opaque cookies for each `info.params` entry (same order).
+    cookies: Vec<usize>,
     values: Vec<f32>,
     /// Pending events, kept sorted by time (stable for equal times). Never grows past `EVENT_CAP`.
     queue: Vec<Event>,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
+    sidechain_port: Option<usize>,
     out_main: Option<usize>,
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
@@ -43,23 +46,28 @@ pub struct ClapPlugin {
     channels: usize,
     max_block: usize,
     latency: usize,
+    tail: usize,
     steady: i64,
     transport: Option<Transport>,
 }
 
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
+        let raw_params = inst.params();
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
+        let cookies: Vec<usize> = ids.iter().map(|&id| raw_params.iter().find(|r| r.id == id).map_or(0, |r| r.cookie)).collect();
         let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
         ClapPlugin {
             inst,
             info,
             ids,
+            cookies,
             values,
             queue: Vec::with_capacity(EVENT_CAP),
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
+            sidechain_port: None,
             out_main: None,
             notes: NoteMode::None,
             midi_in: false,
@@ -67,6 +75,7 @@ impl ClapPlugin {
             channels: 2,
             max_block: 0,
             latency: 0,
+            tail: 0,
             steady: 0,
             transport: None,
         }
@@ -245,16 +254,23 @@ impl Plugin for ClapPlugin {
                 self.inputs = PortBuffers::new(&[], 0);
                 self.outputs = PortBuffers::new(&[], 0);
                 self.in_main = None;
+                self.sidechain_port = None;
                 self.out_main = None;
                 self.max_block = 0;
                 self.latency = 0;
+                self.tail = 0;
                 return;
             }
         };
         self.in_main = pick_main(&ins);
+        self.sidechain_port = ins.iter().enumerate().find(|&(idx, p)| Some(idx) != self.in_main && p.channels > 0).map(|(idx, _)| idx);
         self.out_main = pick_main(&outs);
-        self.inputs = PortBuffers::new(&ins.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
-        self.outputs = PortBuffers::new(&outs.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
+        let in_chs: Vec<u32> = ins.iter().map(|p| p.channels).collect();
+        let in_f64: Vec<bool> = ins.iter().map(|p| p.prefers_f64).collect();
+        let out_chs: Vec<u32> = outs.iter().map(|p| p.channels).collect();
+        let out_f64: Vec<bool> = outs.iter().map(|p| p.prefers_f64).collect();
+        self.inputs = PortBuffers::new_with_flags(&in_chs, &in_f64, mb);
+        self.outputs = PortBuffers::new_with_flags(&out_chs, &out_f64, mb);
         let port = self.inst.note_port();
         self.notes = note_mode(port);
         self.midi_in = port.is_some_and(|p| p.supported & CLAP_NOTE_DIALECT_MIDI != 0);
@@ -263,11 +279,14 @@ impl Plugin for ClapPlugin {
         match self.inst.activate(sr, 1, u32::try_from(mb).unwrap_or(u32::MAX)) {
             Ok(()) => {
                 self.latency = self.inst.latency() as usize;
+                self.tail = self.inst.tail() as usize;
                 self.inst.state().latency_changed.store(false, Ordering::Relaxed);
+                self.inst.state().tail_changed.store(false, Ordering::Relaxed);
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
                 self.latency = 0;
+                self.tail = 0;
             }
         }
     }
@@ -288,6 +307,7 @@ impl Plugin for ClapPlugin {
     fn set_param(&mut self, id: &str, value: f32) -> bool {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&cid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+        let cookie = self.cookies.get(i).copied().unwrap_or(0);
         let v = pi.clamp(value);
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
@@ -296,7 +316,11 @@ impl Plugin for ClapPlugin {
         if let Some(Event::Param { value, .. }) = self.queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
             *value = f64::from(v);
         } else {
-            self.push(Event::Param { time: 0, id: cid, value: f64::from(v) });
+            self.push(Event::Param { time: 0, id: cid, cookie, value: f64::from(v) });
+        }
+        if self.inst.state().params_flush.swap(false, Ordering::Relaxed) {
+            let pending: Vec<Event> = self.queue.iter().copied().filter(|e| matches!(e, Event::Param { .. })).collect();
+            self.inst.flush_params(&pending);
         }
         true
     }
@@ -307,8 +331,18 @@ impl Plugin for ClapPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.process_with_sidechain(io, None, frames);
+    }
+
+    fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], sidechain: Option<&[Vec<f32>]>, frames: usize) {
         if !self.inst.is_active() || self.max_block == 0 {
             return;
+        }
+        if self.inst.state().latency_changed.swap(false, Ordering::Relaxed) {
+            self.latency = self.inst.latency() as usize;
+        }
+        if self.inst.state().tail_changed.swap(false, Ordering::Relaxed) {
+            self.tail = self.inst.tail() as usize;
         }
         let ch = self.channels.min(io.len());
         let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
@@ -328,6 +362,17 @@ impl Plugin for ClapPlugin {
             // Feed the main input port (mono sources fill every port channel).
             if let Some(p) = self.in_main {
                 feed_input(&mut self.inputs, p, io, ch, (start, n));
+            }
+            if let Some(sc_port) = self.sidechain_port {
+                if let Some(sc) = sidechain.filter(|s| !s.is_empty()) {
+                    feed_input(&mut self.inputs, sc_port, sc, sc.len(), (start, n));
+                } else {
+                    for c in 0..self.inputs.channels(sc_port) {
+                        if let Some(dst) = self.inputs.channel_mut(sc_port, c).and_then(|d| d.get_mut(..n)) {
+                            dst.fill(0.0);
+                        }
+                    }
+                }
             }
             let k = self.queue.iter().position(|e| e.time() >= end).unwrap_or(self.queue.len());
             let offset = u32::try_from(start).unwrap_or(u32::MAX);
@@ -356,6 +401,10 @@ impl Plugin for ClapPlugin {
 
     fn latency(&self) -> usize {
         self.latency
+    }
+
+    fn tail_samples(&self) -> usize {
+        self.tail
     }
 
     fn set_transport(&mut self, transport: &Transport) {
@@ -471,6 +520,12 @@ impl PluginEditor for ClapEditor {
     fn state_changed(&mut self) -> bool {
         self.link.host().dirty.swap(false, Ordering::Relaxed)
     }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let &cid = self.ids.get(i)?;
+        self.link.value_text(cid, f64::from(value))
+    }
 }
 
 #[cfg(test)]
@@ -482,7 +537,7 @@ mod tests {
     #[test]
     fn reset_keeps_params_and_one_release_per_key() {
         let mut q = vec![
-            Event::Param { time: 0, id: 4, value: 0.5 },
+            Event::Param { time: 0, id: 4, cookie: 0, value: 0.5 },
             Event::NoteOn { time: 3, key: 60, velocity: 1.0 },
             Event::NoteOff { time: 5, key: 60 },
             Event::NoteOff { time: 9, key: 60 },
@@ -499,7 +554,7 @@ mod tests {
         assert_eq!(
             q,
             vec![
-                Event::Param { time: 0, id: 4, value: 0.5 },
+                Event::Param { time: 0, id: 4, cookie: 0, value: 0.5 },
                 Event::NoteOff { time: 0, key: 60 },
                 Event::NoteOff { time: 0, key: 64 },
                 Event::Midi { time: 0, data: [0x80, 62, 0] },
@@ -516,7 +571,7 @@ mod tests {
         for notes in [NoteMode::Clap, NoteMode::Midi] {
             let mut q = Vec::with_capacity(EVENT_CAP);
             for id in 0..EVENT_CAP as u32 {
-                let _ = push_event(&mut q, Event::Param { time: 0, id, value: 0.0 }, false);
+                let _ = push_event(&mut q, Event::Param { time: 0, id, cookie: 0, value: 0.0 }, false);
             }
             assert_eq!(q.len(), EVENT_CAP - RELEASE_RESERVE, "parameter changes leave the reserve free");
             // Keys 0..4 already have a release queued, and are held again after it.
@@ -544,7 +599,7 @@ mod tests {
             let mut q = Vec::with_capacity(EVENT_CAP);
             let mut held = [false; 128];
             for id in 0..EVENT_CAP as u32 {
-                let _ = push_event(&mut q, Event::Param { time: 0, id, value: 0.0 }, false);
+                let _ = push_event(&mut q, Event::Param { time: 0, id, cookie: 0, value: 0.0 }, false);
             }
             // Key 0 pressed and released over and over fills the reserve with its releases.
             for t in 0..RELEASE_RESERVE as u32 {

@@ -143,6 +143,8 @@ impl HostWindow {
         self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0)
     }
 
+    pub fn pump(&mut self) {}
+
     pub fn close(self) {
         if let Some(h) = self.live() {
             // SAFETY: our own live window; the view was detached before (see `teardown`).

@@ -27,7 +27,7 @@ impl HostWindow {
         let mtm = MainThreadMarker::new().ok_or_else(|| "not on the main thread".to_string())?;
         let _app = NSApplication::sharedApplication(mtm);
         let rect = NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h));
-        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable;
         // SAFETY: a freshly allocated window on the main thread; valid rect and style.
         let window =
             unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false) };
@@ -56,6 +56,8 @@ impl HostWindow {
             w.makeKeyAndOrderFront(None);
         }
     }
+
+    pub fn pump(&self) {}
 
     pub fn is_visible(&self) -> bool {
         self.get().is_some_and(|w| w.isVisible())

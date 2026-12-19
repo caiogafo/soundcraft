@@ -320,11 +320,15 @@ impl Plugin for Reverb {
             if self.lfo >= 1.0 {
                 self.lfo -= 1.0;
             }
-            let (s, c) = (self.lfo * std::f32::consts::TAU).sin_cos();
-            let mods = [0.0, s, 0.0, c, 0.0, -s, 0.0, -c];
+            // Modulate all 8 FDN lines with uncorrelated 45-degree phases and cubic Hermite reads
+            // to prevent metallic flutter while preserving crisp high-frequency decay.
+            let a = self.lfo * std::f32::consts::TAU;
+            let (s0, c0) = a.sin_cos();
+            let (s1, c1) = (a + std::f32::consts::FRAC_PI_4).sin_cos();
+            let mods = [s0, s1, c0, c1, -s0, -s1, -c0, -c1];
             let mut o = [0.0f32; LINES];
             for i in 0..LINES {
-                let raw = self.lines[i].read(base[i] + mod_depth * (1.0 + mods[i]));
+                let raw = self.lines[i].read_cubic((base[i] + mod_depth * (1.0 + mods[i])).max(2.0));
                 self.lp[i] = flush(raw + (self.lp[i] - raw) * damp);
                 o[i] = raw;
             }

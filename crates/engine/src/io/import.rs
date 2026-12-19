@@ -18,9 +18,9 @@ pub(crate) fn parse_meminfo_available_kb(text: &str) -> Option<u64> {
     None
 }
 
-/// Minimum `MemAvailable` (384 MiB) kept free on Linux so the UI, GPU and OS never OOM.
+/// Minimum `MemAvailable` (1 GiB) kept free on Linux so the UI, GPU, AI and OS never OOM.
 #[cfg(all(target_os = "linux", not(test)))]
-const LINUX_MEM_RESERVE_KB: u64 = 384 * 1024;
+const LINUX_MEM_RESERVE_KB: u64 = 1024 * 1024;
 /// Always allow at least 16 MiB (4M `f32` samples) so small clips never fail.
 #[cfg(all(target_os = "linux", not(test)))]
 const MIN_SAMPLE_BUDGET: usize = 4 << 20;

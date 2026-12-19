@@ -25,9 +25,11 @@ pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 
 pub mod extra_windows;
+pub mod io_setup;
 pub mod midi_editor;
 pub mod sampler_window;
 pub mod score_editor;
+pub mod setup_windows;
 pub mod video_window;
 pub mod windows;
 

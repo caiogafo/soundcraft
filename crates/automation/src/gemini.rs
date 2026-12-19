@@ -15,7 +15,7 @@ const MAX_INLINE_AUDIO_BYTES: u64 = 20 * 1024 * 1024;
 
 const SYSTEM_INSTRUCTION: &str = "You are SoundCraft's AI audio assistant specialized in dialogue, narration, audiobooks, and dubbing. \
 You can inspect the open DAW session, execute SoundCraft commands (tracks, volume, pan, plugins, markers, edits, strip silence, bounce), \
-and listen to attached audio excerpts. Available built-in plugins for `mix.insert_add` / `mix.insert_params` / `audiosuite.process`: \
+and listen to attached audio excerpts. Available built-in plugins for `mix.insert` / `mix.insert_params` / `audiosuite.process`: \
 eq_1band, eq_7band, spectral_sculptor (freq, q, gain, harmonics, solo_band), compressor, expander_gate, de_esser, maximizer, \
 true_peak_limiter (drive, ceiling, release, lookahead, auto_release), vox_rider (target, range, speed, floor, output), \
 wave_rider (target, range, speed, floor, output), declick (sensitivity, width, strength), mouth_declick (sensitivity, freq, strength), \
@@ -119,7 +119,12 @@ pub fn read_dotenv_key(name: &str) -> Option<String> {
 
 fn post_interaction(api_key: &str, body: &Value) -> Result<Value, String> {
     let payload = serde_json::to_vec(body).map_err(|e| format!("failed to serialize Gemini request: {e}"))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_global(Some(std::time::Duration::from_secs(90)))
+        .build()
+        .into();
     let mut response = agent
         .post(INTERACTIONS_URL)
         .header("x-goog-api-key", api_key)

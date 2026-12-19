@@ -496,6 +496,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
 }
 
 /// Trim the start of clips under `at` to `at` (Trim Start to Insertion).
+/// When `at` sits inside an existing fade, trims only that fade (Pro Tools A-key fade behavior).
 pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     let tempo = s.tempo.clone();
     let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
@@ -505,7 +506,17 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         if locked(c) {
             continue;
         }
-        if c.range().contains(at) && at > c.start {
+        if c.fade_out.len > 0 && at > c.end().saturating_sub(c.fade_out.len) && at < c.end() {
+            c.fade_out.len = c.end().saturating_sub(at).max(1);
+            n += 1;
+        } else if c.fade_in.len > 0 && at > c.start && at < c.start.saturating_add(c.fade_in.len) {
+            let old = c.start;
+            let fade_end = old.saturating_add(c.fade_in.len);
+            c.trim_start_to(at);
+            c.fade_in.len = fade_end.saturating_sub(c.start).min(c.length).max(1);
+            rebase_midi_start(c, old, tc);
+            n += 1;
+        } else if c.range().contains(at) && at > c.start {
             let old = c.start;
             c.trim_start_to(at);
             rebase_midi_start(c, old, tc);
@@ -516,6 +527,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
 }
 
 /// Trim the end of clips after `at` to `at` (Trim End to Insertion).
+/// When `at` sits inside an existing fade, trims only that fade (Pro Tools S-key fade behavior).
 pub fn trim_end_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
     let mut n = 0;
@@ -523,7 +535,15 @@ pub fn trim_end_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         if locked(c) {
             continue;
         }
-        if at > c.start && at < c.end() {
+        if c.fade_in.len > 0 && at > c.start && at < c.start.saturating_add(c.fade_in.len) {
+            c.fade_in.len = at.saturating_sub(c.start).min(c.length).max(1);
+            n += 1;
+        } else if c.fade_out.len > 0 && at > c.end().saturating_sub(c.fade_out.len) && at < c.end() {
+            let fade_start = c.end().saturating_sub(c.fade_out.len);
+            c.trim_end_to(at);
+            c.fade_out.len = c.end().saturating_sub(fade_start).min(c.length).max(1);
+            n += 1;
+        } else if at > c.start && at < c.end() {
             c.trim_end_to(at);
             n += 1;
         }
@@ -907,12 +927,44 @@ fn material_len(s: &Session, c: &Clip) -> Option<Samples> {
     }
 }
 
+/// Where a crossfade is positioned relative to the cut boundary between two clips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FadePlacement {
+    PreSplice,
+    #[default]
+    Centered,
+    PostSplice,
+}
+
+/// Options for creating or updating fades and crossfades.
+#[derive(Clone, Copy, Debug)]
+pub struct FadeCreateOptions {
+    pub in_shape: FadeShape,
+    pub out_shape: FadeShape,
+    pub in_curvature: f32,
+    pub out_curvature: f32,
+    pub length: Option<Samples>,
+    pub placement: FadePlacement,
+}
+
+impl FadeCreateOptions {
+    pub fn uniform(shape: FadeShape) -> Self {
+        Self { in_shape: shape, out_shape: shape, in_curvature: 0.0, out_curvature: 0.0, length: None, placement: FadePlacement::Centered }
+    }
+}
+
 /// Create fades from a selection (the incumbent's Edit › Fades › Create semantics):
 /// a range across a clip boundary makes a crossfade; at a clip start a fade-in; at its end a fade-out.
 pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> usize {
+    create_fades_with_options(s, track, range, FadeCreateOptions::uniform(shape))
+}
+
+/// Create or update fades/crossfades from a selection with separate in/out shapes, curvatures, and optional length.
+pub fn create_fades_with_options(s: &mut Session, track: TrackId, range: Range, opts: FadeCreateOptions) -> usize {
     if range.is_empty() {
         return 0;
     }
+    let s_sr = s.sample_rate.hz() as i64;
     let handles: Vec<(ClipId, Samples)> = {
         let Some(tr) = s.track(track) else { return 0 };
         tr.clips().iter().map(|c| (c.id, material_len(s, c).map_or(0, |n| n.saturating_sub(c.source_offset()).saturating_sub(c.length)))).collect()
@@ -922,26 +974,50 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     let mut made = 0;
     let mut xfaded: Vec<ClipId> = Vec::new();
     let n = pl.clips.len();
-    // Crossfades between adjacent clips whose boundary is inside the range.
+    // Crossfades between adjacent or already-overlapping clips whose boundary/overlap is inside the range.
     for i in 0..n.saturating_sub(1) {
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
         let boundary = a.end();
+        let a_handle = handles.iter().find(|h| h.0 == a.id).map_or(0, |h| h.1);
+        let b_handle = b.source_offset();
         if b.start == boundary && range.start < boundary && range.end > boundary {
-            let before = boundary - range.start.max(a.start);
-            let after = range.end.min(b.end()) - boundary;
-            let a_handle = handles.iter().find(|h| h.0 == a.id).map_or(0, |h| h.1);
-            let b_handle = b.source_offset();
+            let total_req = opts.length.unwrap_or_else(|| (range.end.min(b.end()) - range.start.max(a.start)).max(1));
+            let (before, after) = match opts.placement {
+                FadePlacement::PreSplice => (total_req.min(boundary - a.start), 0),
+                FadePlacement::PostSplice => (0, total_req.min(b.end() - boundary)),
+                FadePlacement::Centered => (boundary - range.start.max(a.start), range.end.min(b.end()) - boundary),
+            };
             // Extend each clip into the other's territory using its handles.
             let ext_a = after.min(a_handle).max(0);
             let ext_b = before.min(b_handle).max(0);
             if let Some(ca) = pl.clips.get_mut(i) {
                 ca.length += ext_a;
-                ca.fade_out = Fade { len: (ext_a + before).min(ca.length), shape, curvature: 0.0 };
+                ca.fade_out = Fade { len: (ext_a + before).min(ca.length), shape: opts.out_shape, curvature: opts.out_curvature };
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
                 cb.trim_start_to(old - ext_b);
-                cb.fade_in = Fade { len: (ext_b + after).min(cb.length), shape, curvature: 0.0 };
+                cb.fade_in = Fade { len: (ext_b + after).min(cb.length), shape: opts.in_shape, curvature: opts.in_curvature };
+            }
+            made += 1;
+            xfaded.push(a.id);
+            xfaded.push(b.id);
+        } else if b.start < boundary && range.start < boundary && range.end > b.start {
+            // Existing overlap / crossfade: optionally extend if the selection is wider, then update both fades.
+            let ext_a = (range.end - boundary).max(0).min(a_handle);
+            let ext_b = (b.start - range.start).max(0).min(b_handle);
+            let new_a_end = boundary + ext_a;
+            let new_b_start = b.start - ext_b;
+            let overlap_len = new_a_end.saturating_sub(new_b_start).max(1);
+            if let Some(ca) = pl.clips.get_mut(i) {
+                ca.length += ext_a;
+                let len = opts.length.unwrap_or(overlap_len).min(ca.length).max(1);
+                ca.fade_out = Fade { len, shape: opts.out_shape, curvature: opts.out_curvature };
+            }
+            if let Some(cb) = pl.clips.get_mut(i + 1) {
+                cb.trim_start_to(new_b_start);
+                let len = opts.length.unwrap_or(overlap_len).min(cb.length).max(1);
+                cb.fade_in = Fade { len, shape: opts.in_shape, curvature: opts.in_curvature };
             }
             made += 1;
             xfaded.push(a.id);
@@ -950,14 +1026,72 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     }
     for c in pl.clips.iter_mut().filter(|c| !xfaded.contains(&c.id)) {
         if range.start <= c.start && range.end > c.start && range.end < c.end() {
-            c.fade_in = Fade { len: range.end - c.start, shape, curvature: 0.0 };
+            let len = opts.length.unwrap_or(range.end - c.start).min(c.length).max(1);
+            c.fade_in = Fade { len, shape: opts.in_shape, curvature: opts.in_curvature };
             made += 1;
         } else if range.end >= c.end() && range.start > c.start && range.start < c.end() {
-            c.fade_out = Fade { len: c.end() - range.start, shape, curvature: 0.0 };
+            let len = opts.length.unwrap_or(c.end() - range.start).min(c.length).max(1);
+            c.fade_out = Fade { len, shape: opts.out_shape, curvature: opts.out_curvature };
             made += 1;
+        } else if range.start <= c.start && range.end >= c.end() && c.length > 0 {
+            let mut updated = false;
+            if c.fade_in.len > 0 {
+                let len = opts.length.unwrap_or(c.fade_in.len).min(c.length).max(1);
+                c.fade_in = Fade { len, shape: opts.in_shape, curvature: opts.in_curvature };
+                updated = true;
+            }
+            if c.fade_out.len > 0 {
+                let len = opts.length.unwrap_or(c.fade_out.len).min(c.length).max(1);
+                c.fade_out = Fade { len, shape: opts.out_shape, curvature: opts.out_curvature };
+                updated = true;
+            }
+            if !updated {
+                let default_len = (s_sr / 10).max(1);
+                let half = (c.length / 2).max(1);
+                let l = opts.length.unwrap_or(default_len).min(half).max(1);
+                c.fade_in = Fade { len: l, shape: opts.in_shape, curvature: opts.in_curvature };
+                c.fade_out = Fade { len: l, shape: opts.out_shape, curvature: opts.out_curvature };
+                updated = true;
+            }
+            if updated {
+                made += 1;
+            }
         }
     }
     made
+}
+
+/// Slide an existing fade-in or fade-out forward/backward by trimming or recovering the clip's
+/// start/end edge up to the underlying source material boundary, preserving the fade's length,
+/// shape and curvature.
+pub fn slide_fade(s: &mut Session, id: ClipId, fade_in: bool, target_edge: Samples) -> bool {
+    let Some((_, clip)) = s.find_clip(id) else { return false };
+    if clip.length <= 0 {
+        return false;
+    }
+    let fade = if fade_in { clip.fade_in } else { clip.fade_out };
+    if fade.len <= 0 {
+        return false;
+    }
+    let max_source = material_len(s, clip);
+    let src_off = clip.source_offset();
+    let old_start = clip.start;
+    let old_end = clip.end();
+    let Some(c) = s.find_clip_mut(id) else { return false };
+    if fade_in {
+        let min_start = old_start.saturating_sub(src_off).max(0);
+        let max_start = old_end.saturating_sub(1).max(min_start);
+        let new_start = target_edge.clamp(min_start, max_start);
+        c.trim_start_to(new_start);
+        c.fade_in = Fade { len: fade.len.min(c.length).max(1), shape: fade.shape, curvature: fade.curvature };
+    } else {
+        let min_end = old_start.saturating_add(1);
+        let max_end = max_source.map_or(i64::MAX, |ml| old_start.saturating_add(ml.saturating_sub(src_off))).max(min_end);
+        let new_end = target_edge.clamp(min_end, max_end);
+        c.trim_end_to(new_end);
+        c.fade_out = Fade { len: fade.len.min(c.length).max(1), shape: fade.shape, curvature: fade.curvature };
+    }
+    true
 }
 
 /// Remove fades on clips touching `range`.

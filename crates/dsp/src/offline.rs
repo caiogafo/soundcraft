@@ -796,6 +796,7 @@ pub fn apply_plugin(ch: &mut [Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f
 /// Like [`apply_plugin`] but returns new buffers extended by the plugin's tail (capped at 60 s).
 pub fn apply_plugin_with_tail(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Vec<Vec<f32>> {
     let len = max_len(ch);
+    plugin.set_offline(true);
     plugin.prepare(sane_sr(sample_rate), 1024, ch.len());
     let tail = plugin.tail_samples().min((sane_sr(sample_rate) * 60.0) as usize);
     render(ch, plugin, sample_rate, (len + tail).min(MAX_OFFLINE_SAMPLES))
@@ -805,6 +806,7 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
     const BLOCK: usize = 1024;
     let sr = sane_sr(sample_rate);
     let channels = ch.len();
+    plugin.set_offline(true);
     plugin.prepare(sr, BLOCK, channels);
     plugin.reset();
     let lat = plugin.latency().min(MAX_OFFLINE_SAMPLES);

@@ -29,6 +29,23 @@ pub(super) mod recent;
 pub mod recovery;
 pub mod spot;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FadeDialogKind {
+    FadeIn,
+    FadeOut,
+    Crossfade,
+}
+
+impl FadeDialogKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FadeIn => "Fade In",
+            Self::FadeOut => "Fade Out",
+            Self::Crossfade => "Crossfade",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
@@ -87,7 +104,18 @@ pub enum Dialog {
     }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
     Fades {
+        kind: FadeDialogKind,
         shape: String,
+        out_shape: String,
+        curvature: f32,
+        out_curvature: f32,
+        link: bool,
+        placement: String,
+        length_tc: String,
+        length_samples: Samples,
+        length_edited: bool,
+        seeded: bool,
+        clip_side: Option<(ClipId, bool)>,
     },
     StripSilence {
         threshold: f64,
@@ -141,6 +169,10 @@ pub enum Dialog {
         import_audio: bool,
         location: VideoImportLocation,
         timecode: String,
+    },
+    Error {
+        title: String,
+        message: String,
     },
 }
 
@@ -206,6 +238,7 @@ impl Dialogs {
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
+            Dialog::Error { .. } => "error",
         })
     }
 
@@ -347,7 +380,7 @@ impl Dialogs {
             "event.quantize" => {
                 Dialog::Number { cmd: id.into(), title: "Quantize strength".into(), key: "strength".into(), value: 100.0, suffix: "%".into() }
             }
-            "edit.fades_create" => Dialog::Fades { shape: "equal power".into() },
+            "edit.fades_create" => open_fades_dialog(e.session()),
             "edit.strip_silence" => {
                 let StripValues([threshold, min_ms, pre_ms, post_ms]) = self.strip_values;
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms }
@@ -583,6 +616,7 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), crate::localization::text("Path"));
     let mut picked = None;
+    let pointer_browse = !ui.ctx().input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
     // Import Audio picks several files at once; every other open dialog takes one.
     let multi = cmd == "file.import_audio" && app.services.pick_open_many.is_some();
     if multi
@@ -626,7 +660,16 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         picked = Some(p);
     }
     match picked.as_deref().map(unicode) {
-        Some(Ok(text)) => *path = text.to_owned(),
+        Some(Ok(text)) => {
+            *path = text.to_owned();
+            // Picking a file to open/import via mouse click should act immediately once the OS
+            // file picker returns instead of leaving the user stuck on the PathPrompt window.
+            if pointer_browse && matches!(cmd, "session.open" | "file.import_audio" | "file.import_midi") {
+                let mut v = json!({});
+                v[key] = json!(text);
+                return Some((cmd.to_string(), v));
+            }
+        }
         Some(Err(e)) => app.ui.status = crate::localization::error_text(&e.to_string()),
         None => {}
     }
@@ -747,6 +790,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+        Dialog::Error { title, .. } => title.as_str(),
     }
     .to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
@@ -939,12 +983,260 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = d.command(app.engine.session());
                     }
                 }
-                Dialog::Fades { shape } => {
-                    for s in soundcraft_model::FadeShape::ALL {
-                        ui.radio_value(shape, s.label().to_lowercase(), crate::localization::text(s.label()));
+                Dialog::Fades {
+                    kind,
+                    shape,
+                    out_shape,
+                    curvature,
+                    out_curvature,
+                    link,
+                    placement,
+                    length_tc,
+                    length_samples,
+                    length_edited,
+                    seeded,
+                    clip_side,
+                } => {
+                    let sess = app.engine.session_arc();
+                    if !*seeded {
+                        *seeded = true;
+                        let last = &app.ui.last_fades;
+                        *shape = last.shape.clone();
+                        *out_shape = last.out_shape.clone();
+                        *curvature = last.curvature;
+                        *out_curvature = last.out_curvature;
+                        *link = last.link;
+                        *placement = last.placement.clone();
+                        if sess.edit.selection.is_empty()
+                            || sess.edit.selected_tracks.iter().any(|tid| {
+                                sess.track(*tid).is_some_and(|tr| {
+                                    tr.clips().iter().any(|c| sess.edit.selection.start <= c.start && sess.edit.selection.end >= c.end())
+                                })
+                            })
+                        {
+                            *length_samples = last.length_samples.max(1);
+                            *length_tc = format_fade_tc(&sess, *length_samples);
+                        }
+                        if let Some((cid, side)) = app.ui.selected_fade
+                            && clip_side.is_none()
+                            && sess.edit.selection.is_empty()
+                            && let Some((_, c)) = sess.find_clip(cid)
+                        {
+                            let f = if side { c.fade_in } else { c.fade_out };
+                            if f.len > 0 {
+                                *clip_side = Some((cid, side));
+                                *kind = if side { FadeDialogKind::FadeIn } else { FadeDialogKind::FadeOut };
+                                *length_samples = f.len.max(1);
+                                *length_tc = format_fade_tc(&sess, *length_samples);
+                            }
+                        }
                     }
+                    // Top preset bar (1..5): click loads preset, Shift+click saves current settings to that slot.
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(crate::localization::text("Presets")).strong());
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        for idx in 0..5 {
+                            let is_active = app.ui.last_fades.active_preset == Some(idx);
+                            let lbl = format!("{}", idx + 1);
+                            let btn = egui::Button::new(lbl).selected(is_active);
+                            let resp = ui.add(btn).on_hover_text(crate::localization::text("Click to load · Shift+click to save preset"));
+                            if resp.clicked() {
+                                if shift {
+                                    let len_now = parse_fade_tc(&sess, length_tc).unwrap_or(*length_samples).max(1);
+                                    app.ui.last_fades.presets[idx] = crate::FadePreset {
+                                        shape: shape.clone(),
+                                        out_shape: out_shape.clone(),
+                                        curvature: *curvature,
+                                        out_curvature: *out_curvature,
+                                        link: *link,
+                                        placement: placement.clone(),
+                                        length_samples: len_now,
+                                    };
+                                    app.ui.last_fades.active_preset = Some(idx);
+                                } else {
+                                    let pr = app.ui.last_fades.presets[idx].clone();
+                                    *shape = pr.shape;
+                                    *out_shape = pr.out_shape;
+                                    *curvature = pr.curvature;
+                                    *out_curvature = pr.out_curvature;
+                                    *link = pr.link;
+                                    *placement = pr.placement;
+                                    *length_samples = pr.length_samples.max(1);
+                                    *length_tc = format_fade_tc(&sess, *length_samples);
+                                    *length_edited = true;
+                                    app.ui.last_fades.active_preset = Some(idx);
+                                }
+                            }
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new(crate::localization::text(kind.label())).strong());
+                    });
+                    ui.add_space(4.0);
+                    // 3-panel visual curve preview: Fade In | Crossfade | Fade Out.
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(crate::localization::text("Fade In"));
+                            draw_fade_curve_box(
+                                ui,
+                                egui::vec2(175.0, 105.0),
+                                FadeDialogKind::FadeIn,
+                                shape,
+                                out_shape,
+                                curvature,
+                                out_curvature,
+                                *link,
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(crate::localization::text("Crossfade"));
+                            draw_fade_curve_box(
+                                ui,
+                                egui::vec2(215.0, 105.0),
+                                FadeDialogKind::Crossfade,
+                                shape,
+                                out_shape,
+                                curvature,
+                                out_curvature,
+                                *link,
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(crate::localization::text("Fade Out"));
+                            draw_fade_curve_box(
+                                ui,
+                                egui::vec2(175.0, 105.0),
+                                FadeDialogKind::FadeOut,
+                                shape,
+                                out_shape,
+                                curvature,
+                                out_curvature,
+                                *link,
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    // 3-column controls matching the 3 curve panels.
+                    ui.columns(3, |cols| {
+                        // Left: Fade In Shape & Curvature
+                        cols[0].label(egui::RichText::new(crate::localization::text("Fade In Shape")).strong());
+                        for s in soundcraft_model::FadeShape::ALL {
+                            if cols[0].radio_value(shape, s.label().to_lowercase(), crate::localization::text(s.label())).changed() && *link {
+                                *out_shape = shape.clone();
+                            }
+                        }
+                        cols[0].add_space(2.0);
+                        cols[0].horizontal(|ui| {
+                            ui.label(crate::localization::text("Curvature"));
+                            if ui
+                                .add(egui::Slider::new(curvature, -1.0..=1.0).step_by(0.01))
+                                .accessible_name(crate::localization::text("Curvature"))
+                                .changed()
+                                && *link
+                            {
+                                *out_curvature = *curvature;
+                            }
+                        });
+
+                        // Center: Link, Placement & Length (Timecode)
+                        cols[1].label(egui::RichText::new(crate::localization::text("Link")).strong());
+                        if cols[1].checkbox(link, crate::localization::text("Link In / Out")).changed() && *link {
+                            *out_shape = shape.clone();
+                            *out_curvature = *curvature;
+                        }
+                        cols[1].add_space(4.0);
+                        cols[1].label(egui::RichText::new(crate::localization::text("Placement")).strong());
+                        cols[1].radio_value(placement, "pre".into(), crate::localization::text("Pre-splice"));
+                        cols[1].radio_value(placement, "centered".into(), crate::localization::text("Centered"));
+                        cols[1].radio_value(placement, "post".into(), crate::localization::text("Post-splice"));
+                        cols[1].add_space(4.0);
+                        let frame_step = sess.frame_rate.samples_per_frame(sess.sample_rate).round().max(1.0) as Samples;
+                        cols[1].horizontal(|ui| {
+                            ui.label(crate::localization::text("Length (TC)"));
+                            if ui.small_button("-").clicked() {
+                                let cur = parse_fade_tc(&sess, length_tc).unwrap_or(*length_samples);
+                                *length_samples = cur.saturating_sub(frame_step).max(1);
+                                *length_tc = format_fade_tc(&sess, *length_samples);
+                                *length_edited = true;
+                            }
+                            if ui
+                                .add(egui::TextEdit::singleline(length_tc).desired_width(86.0))
+                                .accessible_name(crate::localization::text("Length (TC)"))
+                                .changed()
+                            {
+                                *length_edited = true;
+                                if let Some(parsed) = parse_fade_tc(&sess, length_tc) {
+                                    *length_samples = parsed.max(1);
+                                }
+                            }
+                            if ui.small_button("+").clicked() {
+                                let cur = parse_fade_tc(&sess, length_tc).unwrap_or(*length_samples);
+                                *length_samples = cur.saturating_add(frame_step).max(1);
+                                *length_tc = format_fade_tc(&sess, *length_samples);
+                                *length_edited = true;
+                            }
+                        });
+
+                        // Right: Fade Out Shape & Out Curvature
+                        cols[2].label(egui::RichText::new(crate::localization::text("Fade Out Shape")).strong());
+                        for s in soundcraft_model::FadeShape::ALL {
+                            if cols[2].radio_value(out_shape, s.label().to_lowercase(), crate::localization::text(s.label())).changed() && *link {
+                                *shape = out_shape.clone();
+                            }
+                        }
+                        cols[2].add_space(2.0);
+                        cols[2].horizontal(|ui| {
+                            ui.label(crate::localization::text("Out Curvature"));
+                            if ui
+                                .add(egui::Slider::new(out_curvature, -1.0..=1.0).step_by(0.01))
+                                .accessible_name(crate::localization::text("Out Curvature"))
+                                .changed()
+                                && *link
+                            {
+                                *curvature = *out_curvature;
+                            }
+                        });
+                    });
                     if buttons(ui, "OK", enter) {
-                        action = Some(("edit.fades_create".into(), json!({"shape": shape})));
+                        let len_samples = parse_fade_tc(&sess, length_tc).unwrap_or(*length_samples).max(1);
+                        // Always persist the last saved settings so the next Ctrl+F and F reuse them.
+                        app.ui.last_fades.shape = shape.clone();
+                        app.ui.last_fades.out_shape = out_shape.clone();
+                        app.ui.last_fades.curvature = *curvature;
+                        app.ui.last_fades.out_curvature = *out_curvature;
+                        app.ui.last_fades.link = *link;
+                        app.ui.last_fades.placement = placement.clone();
+                        app.ui.last_fades.length_samples = len_samples;
+                        if let Some((cid, fade_in)) = *clip_side {
+                            let (sh, cv) = if fade_in { (shape.as_str(), *curvature) } else { (out_shape.as_str(), *out_curvature) };
+                            action = Some((
+                                "edit.fades_create".into(),
+                                json!({
+                                    "clip": cid.0,
+                                    "side": if fade_in { "in" } else { "out" },
+                                    "length": len_samples,
+                                    "shape": sh,
+                                    "curvature": cv,
+                                }),
+                            ));
+                        } else {
+                            let mut params = json!({
+                                "shape": shape,
+                                "out_shape": out_shape,
+                                "curvature": *curvature,
+                                "out_curvature": *out_curvature,
+                                "placement": placement,
+                            });
+                            let r = sess.edit.selection;
+                            let whole_or_empty =
+                                r.is_empty()
+                                    || sess.edit.selected_tracks.iter().any(|tid| {
+                                        sess.track(*tid).is_some_and(|tr| tr.clips().iter().any(|c| r.start <= c.start && r.end >= c.end()))
+                                    });
+                            if *length_edited || whole_or_empty {
+                                params["length"] = json!(len_samples);
+                            }
+                            action = Some(("edit.fades_create".into(), params));
+                        }
                     }
                 }
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
@@ -1084,6 +1376,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         });
                     }
                 }
+                Dialog::Error { message, .. } => {
+                    ui.set_max_width(420.0);
+                    ui.label(egui::RichText::new(message.as_str()).color(Tokens::current().meter_red));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::localization::text("OK")).clicked() || enter {
+                            keep = false;
+                        }
+                    });
+                }
             }
         });
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
@@ -1153,7 +1455,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
                 Ok(_) => {}
-                Err(e) => app.ui.status = e,
+                Err(e) => {
+                    app.ui.status = e.clone();
+                    if cmd == "session.open" {
+                        app.dialogs.open = Some(Dialog::Error { title: "Open Session".into(), message: e });
+                    }
+                }
             }
         }
     }
@@ -1274,6 +1581,182 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
     let part = |i: usize, unit: i64| parts.get(i).copied().unwrap_or(0).checked_mul(unit);
     let ticks = part(0, meter.ticks_per_bar())?.checked_add(part(1, meter.ticks_per_beat())?)?.checked_add(part(2, 1)?)?;
     Some(s.tempo.tick_to_samples(from.checked_add(ticks)?, s.sample_rate).saturating_sub(start))
+}
+
+fn open_fades_dialog(s: &Session) -> Dialog {
+    let sr = s.sample_rate.hz().max(1);
+    let r = s.edit.selection;
+    let mut kind = FadeDialogKind::FadeIn;
+    let mut in_fade = soundcraft_model::Fade { len: 0, shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+    let mut out_fade = in_fade;
+    let mut found = false;
+    let mut len_samples = if !r.is_empty() { (r.end - r.start).max(1) } else { (sr as i64 / 10).max(1) };
+
+    if !r.is_empty() {
+        'tracks: for tid in &s.edit.selected_tracks {
+            let Some(tr) = s.track(*tid) else { continue };
+            let clips = tr.clips();
+            for i in 0..clips.len().saturating_sub(1) {
+                let (a, b) = (&clips[i], &clips[i + 1]);
+                let boundary = a.end();
+                if (b.start == boundary && r.start < boundary && r.end > boundary) || (b.start < boundary && r.start < boundary && r.end > b.start) {
+                    kind = FadeDialogKind::Crossfade;
+                    if a.fade_out.len > 0 {
+                        out_fade = a.fade_out;
+                    }
+                    if b.fade_in.len > 0 {
+                        in_fade = b.fade_in;
+                    }
+                    if b.start < boundary {
+                        len_samples = (boundary - b.start).max(1);
+                    }
+                    found = true;
+                    break 'tracks;
+                }
+            }
+            for c in clips {
+                if r.start <= c.start && r.end > c.start && r.end < c.end() {
+                    kind = FadeDialogKind::FadeIn;
+                    if c.fade_in.len > 0 {
+                        in_fade = c.fade_in;
+                    }
+                    len_samples = (r.end - c.start).max(1);
+                    found = true;
+                    break 'tracks;
+                } else if r.end >= c.end() && r.start > c.start && r.start < c.end() {
+                    kind = FadeDialogKind::FadeOut;
+                    if c.fade_out.len > 0 {
+                        out_fade = c.fade_out;
+                    }
+                    len_samples = (c.end() - r.start).max(1);
+                    found = true;
+                    break 'tracks;
+                }
+            }
+        }
+    }
+    if !found
+        && let Some(cid) = s.edit.selected_clips.first()
+        && let Some((_, c)) = s.find_clip(*cid)
+    {
+        if c.fade_out.len > 0 && c.fade_in.len == 0 {
+            kind = FadeDialogKind::FadeOut;
+            out_fade = c.fade_out;
+            len_samples = c.fade_out.len;
+        } else if c.fade_in.len > 0 {
+            kind = FadeDialogKind::FadeIn;
+            in_fade = c.fade_in;
+            len_samples = c.fade_in.len;
+        }
+    }
+    let primary = if kind == FadeDialogKind::FadeOut { out_fade } else { in_fade };
+    let shape = primary.shape.label().to_lowercase();
+    let out_shape_str = if kind == FadeDialogKind::Crossfade { out_fade.shape.label().to_lowercase() } else { shape.clone() };
+    let link = shape == out_shape_str && (in_fade.curvature - out_fade.curvature).abs() < 1e-4;
+    Dialog::Fades {
+        kind,
+        shape,
+        out_shape: out_shape_str,
+        curvature: primary.curvature,
+        out_curvature: if kind == FadeDialogKind::Crossfade { out_fade.curvature } else { primary.curvature },
+        link,
+        placement: "centered".into(),
+        length_tc: format_fade_tc(s, len_samples),
+        length_samples: len_samples,
+        length_edited: false,
+        seeded: false,
+        clip_side: None,
+    }
+}
+
+fn format_fade_tc(s: &Session, samples: Samples) -> String {
+    soundcraft_time::format_length(0, samples.max(1), soundcraft_time::TimeFormat::Timecode, s.sample_rate, &s.tempo, s.frame_rate)
+}
+
+fn parse_fade_tc(s: &Session, text: &str) -> Option<Samples> {
+    let trimmed = text.trim();
+    soundcraft_time::parse_position(trimmed, soundcraft_time::TimeFormat::Timecode, s.sample_rate, &s.tempo, s.frame_rate, 0, 0)
+        .or_else(|_| soundcraft_time::parse_position(trimmed, soundcraft_time::TimeFormat::MinSecs, s.sample_rate, &s.tempo, s.frame_rate, 0, 0))
+        .or_else(|_| soundcraft_time::parse_position(trimmed, soundcraft_time::TimeFormat::Samples, s.sample_rate, &s.tempo, s.frame_rate, 0, 0))
+        .ok()
+        .filter(|v| *v > 0)
+}
+
+fn draw_fade_curve_box(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    kind: FadeDialogKind,
+    shape: &str,
+    out_shape: &str,
+    curvature: &mut f32,
+    out_curvature: &mut f32,
+    link: bool,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let p = ui.painter_at(rect);
+    p.rect(rect, 3.0, egui::Color32::from_rgb(32, 33, 36), egui::Stroke::new(1.0, egui::Color32::from_rgb(65, 68, 76)), egui::StrokeKind::Inside);
+    let inner = rect.shrink(4.0);
+    let in_sh = soundcraft_model::FadeShape::from_id(shape).unwrap_or(soundcraft_model::FadeShape::EqualPower);
+    let out_sh = soundcraft_model::FadeShape::from_id(out_shape).unwrap_or(in_sh);
+    let fade_in_m = soundcraft_model::Fade { len: 1000, shape: in_sh, curvature: *curvature };
+    let fade_out_m = soundcraft_model::Fade { len: 1000, shape: out_sh, curvature: *out_curvature };
+
+    if resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let target_gain = ((inner.max.y - pos.y) / inner.height().max(1.0)).clamp(0.02, 0.98);
+        if kind == FadeDialogKind::FadeOut {
+            *out_curvature = fade_out_m.curvature_for_midpoint_gain(target_gain);
+            if link {
+                *curvature = *out_curvature;
+            }
+        } else {
+            *curvature = fade_in_m.curvature_for_midpoint_gain(target_gain);
+            if link {
+                *out_curvature = *curvature;
+            }
+        }
+    }
+
+    let steps = 48usize;
+    let plot = |f: soundcraft_model::Fade, is_in: bool| -> Vec<egui::Pos2> {
+        (0..=steps)
+            .map(|i| {
+                let k = i as f32 / steps as f32;
+                let g = f.gain(if is_in { k } else { 1.0 - k });
+                egui::pos2(inner.min.x + inner.width() * k, inner.max.y - inner.height() * g)
+            })
+            .collect()
+    };
+    let in_col = egui::Color32::from_rgb(225, 70, 110);
+    let out_col = egui::Color32::from_rgb(145, 155, 235);
+    let fill_under = |pts: &[egui::Pos2], col: egui::Color32| {
+        let mut poly = pts.to_vec();
+        poly.push(egui::pos2(inner.max.x, inner.max.y));
+        poly.push(egui::pos2(inner.min.x, inner.max.y));
+        p.add(egui::Shape::convex_polygon(poly, egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 38), egui::Stroke::NONE));
+    };
+
+    match kind {
+        FadeDialogKind::Crossfade => {
+            let pts_out = plot(fade_out_m, false);
+            let pts_in = plot(fade_in_m, true);
+            fill_under(&pts_out, out_col);
+            fill_under(&pts_in, in_col);
+            p.add(egui::Shape::line(pts_out, egui::Stroke::new(1.8, out_col)));
+            p.add(egui::Shape::line(pts_in, egui::Stroke::new(1.8, in_col)));
+        }
+        FadeDialogKind::FadeIn => {
+            let pts = plot(fade_in_m, true);
+            fill_under(&pts, in_col);
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.8, in_col)));
+        }
+        FadeDialogKind::FadeOut => {
+            let pts = plot(fade_out_m, false);
+            fill_under(&pts, out_col);
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.8, out_col)));
+        }
+    }
 }
 
 #[cfg(test)]

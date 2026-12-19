@@ -41,6 +41,30 @@ const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 /// plugin that has been used can crash when its module exit only runs from an exit handler.
 pub fn shutdown_plugin_hosts() {
     soundcraft_vst3_host::shutdown();
+    soundcraft_clap_host::shutdown();
+}
+
+/// Configures crash-safe out-of-process plugin scanning and persistent scan cache/quarantine
+/// storage for VST3 and CLAP hosts.
+pub fn configure_plugin_scanners(probe_exe: Option<std::path::PathBuf>, cache_dir: Option<std::path::PathBuf>) {
+    soundcraft_vst3_host::configure_scanner(probe_exe.clone(), cache_dir.clone());
+    soundcraft_clap_host::configure_scanner(probe_exe, cache_dir);
+}
+
+/// Probes a single plugin bundle (`vst3` or `clap`) in-process and serializes its descriptors to
+/// JSON. Intended for isolated child processes (`soundcraft --probe-plugin <format> <path>`).
+pub fn probe_plugin_bundle(format: &str, path: &std::path::Path) -> std::result::Result<String, String> {
+    match format {
+        "vst3" => {
+            let ds = soundcraft_vst3_host::load_bundle(path).map_err(|e| e.to_string())?;
+            serde_json::to_string(&ds).map_err(|e| e.to_string())
+        }
+        "clap" => {
+            let ds = soundcraft_clap_host::load_bundle(path).map_err(|e| e.to_string())?;
+            serde_json::to_string(&ds).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown plugin format `{other}` (expected `vst3` or `clap`)")),
+    }
 }
 
 /// A new [`soundcraft_model::AutoName::id`] for a scheme in `s`: a hash of a counter, never 0 and

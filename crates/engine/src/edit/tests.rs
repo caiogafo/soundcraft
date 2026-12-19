@@ -239,6 +239,53 @@ fn fades_and_crossfades() {
     assert_eq!((c[0].end(), c[1].start), (3000, 3000));
 }
 
+#[test]
+fn crossfade_updates_already_overlapping_clips_with_custom_shapes_and_curvature() {
+    let (mut s, t) = session_with_clip();
+    separate_at(&mut s, t, 3000);
+    assert_eq!(create_fades(&mut s, t, Range::new(2900, 3100), FadeShape::EqualPower), 1);
+    let opts = FadeCreateOptions {
+        in_shape: FadeShape::SCurve,
+        out_shape: FadeShape::Exponential,
+        in_curvature: 0.4,
+        out_curvature: -0.3,
+        length: None,
+        placement: FadePlacement::Centered,
+    };
+    assert_eq!(create_fades_with_options(&mut s, t, Range::new(2850, 3150), opts), 1);
+    let c = s.track(t).unwrap().clips();
+    assert_eq!(c[0].end(), 3150);
+    assert_eq!(c[1].start, 2850);
+    assert_eq!(c[0].fade_out, Fade { len: 300, shape: FadeShape::Exponential, curvature: -0.3 });
+    assert_eq!(c[1].fade_in, Fade { len: 300, shape: FadeShape::SCurve, curvature: 0.4 });
+}
+
+#[test]
+fn whole_clip_fade_creates_in_and_out_and_slide_fade_recovers_within_source_bounds() {
+    let (mut s, t) = session_with_clip();
+    let id = s.track(t).unwrap().clips()[0].id;
+    // Trim both sides so there is audio handle material available on both ends.
+    s.find_clip_mut(id).unwrap().trim_start_to(1500);
+    s.find_clip_mut(id).unwrap().trim_end_to(4000);
+    let r = s.find_clip(id).unwrap().1.range();
+    assert_eq!(create_fades_with_options(&mut s, t, r, FadeCreateOptions::uniform(FadeShape::EqualPower)), 1);
+    let c = s.find_clip(id).unwrap().1;
+    assert!(c.fade_in.len > 0 && c.fade_out.len > 0, "whole-clip fade must create both fade-in and fade-out");
+    let orig_out_len = c.fade_out.len;
+    // Slide fade-out forward past source end (10_000): recovers audio up to source limit and stops there.
+    assert!(slide_fade(&mut s, id, false, 15_000));
+    let c = s.find_clip(id).unwrap().1;
+    assert_eq!(c.end(), 10_000);
+    assert_eq!(c.fade_out.len, orig_out_len);
+    // Slide fade-in backward past source start: recovers audio up to source offset 0 (start = 0) and stops there.
+    let orig_in_len = c.fade_in.len;
+    assert!(slide_fade(&mut s, id, true, -500));
+    let c = s.find_clip(id).unwrap().1;
+    assert_eq!(c.start, 0);
+    assert_eq!(c.source_offset(), 0);
+    assert_eq!(c.fade_in.len, orig_in_len);
+}
+
 fn three_clips() -> (Session, TrackId, [ClipId; 3]) {
     let (mut s, t) = session_with_clip();
     let ids = [s.new_clip_id(), s.new_clip_id(), s.new_clip_id()];

@@ -1,8 +1,9 @@
 use super::events::ostream_write;
 use super::host::HostState;
 use super::{
-    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_state, clap_window,
-    clap_window_handle, hostwin,
+    Arc, CLAP_POSIX_FD_ERROR, CLAP_POSIX_FD_READ, CLAP_POSIX_FD_WRITE, CStr, CString, Instant, Mutex, Ordering, PoisonError, c_char, c_void,
+    clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_params, clap_plugin_posix_fd_support, clap_plugin_state, clap_plugin_timer_support,
+    clap_posix_fd_flags, clap_window, clap_window_handle, hostwin, read_name,
 };
 
 // ---- editor (clap.gui) ---------------------------------------------------------------------
@@ -41,6 +42,9 @@ pub(super) struct GuiInner {
     pub(super) plugin: *const clap_plugin,
     pub(super) gui: *const clap_plugin_gui,
     pub(super) state: *const clap_plugin_state,
+    pub(super) params: *const clap_plugin_params,
+    pub(super) timer: *const clap_plugin_timer_support,
+    pub(super) posix_fd: *const clap_plugin_posix_fd_support,
     /// The plugin instance exists (cleared by `Instance::drop` before it destroys the plugin).
     pub(super) alive: bool,
     pub(super) created: bool,
@@ -67,6 +71,9 @@ impl Default for GuiLink {
                 plugin: std::ptr::null(),
                 gui: std::ptr::null(),
                 state: std::ptr::null(),
+                params: std::ptr::null(),
+                timer: std::ptr::null(),
+                posix_fd: std::ptr::null(),
                 alive: false,
                 created: false,
                 visible: false,
@@ -126,7 +133,7 @@ impl GuiLink {
             if hostwin::SUPPORTED && unsafe { supported(g.plugin, api.as_ptr(), false) } {
                 return self.open_embedded(&mut g, vt, api, title);
             }
-            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on macOS and Windows only".into());
+            return Err("this plugin offers only an embedded editor, which is not supported on this platform".into());
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
@@ -190,7 +197,11 @@ impl GuiLink {
                 return Err(e);
             }
         };
-        let parent = clap_window { api: api.as_ptr(), specific: clap_window_handle { ptr: win.parent() } };
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        let specific = clap_window_handle { x11: win.x11_window() };
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android")))))]
+        let specific = clap_window_handle { ptr: win.parent() };
+        let parent = clap_window { api: api.as_ptr(), specific };
         // SAFETY: live plugin with a created embedded GUI; `parent` names our live window and
         // outlives the call.
         if !unsafe { set_parent(g.plugin, &parent) } {
@@ -246,6 +257,23 @@ impl GuiLink {
         unsafe { save(g.plugin, &stream) }.then_some(out)
     }
 
+    /// Formats `value` for parameter `id` via `clap_plugin_params.value_to_text` (main thread).
+    pub fn value_text(&self, id: u32, value: f64) -> Option<String> {
+        if !on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        if !g.alive {
+            return None;
+        }
+        // SAFETY: `params` is null or the plugin's static extension vtable, valid while `alive`.
+        let f = unsafe { g.params.as_ref() }?.value_to_text?;
+        let mut buf = [0 as c_char; 128];
+        // SAFETY: live plugin under the lock; `buf` holds its full declared length.
+        let ok = unsafe { f(g.plugin, id, value, buf.as_mut_ptr(), buf.len() as u32) };
+        ok.then(|| read_name(&buf)).filter(|s| !s.is_empty())
+    }
+
     /// Closes (destroys) the editor.
     pub fn close(&self) {
         if !on_main_thread() {
@@ -277,6 +305,9 @@ impl GuiLink {
             }
         }
         if g.created {
+            if let Some(win) = &g.window {
+                win.pump();
+            }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
             if resize != 0
                 && let Some(win) = &g.window
@@ -292,9 +323,17 @@ impl GuiLink {
                 // The user closed the embedded editor's host window: free the editor.
                 GuiLink::destroy(&mut g);
             } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
-                // The user closed the floating window (or the plugin lost its GUI): free it.
-                self.host.gui_destroyed.store(false, Ordering::Relaxed);
-                GuiLink::destroy(&mut g);
+                // The user closed the floating window (or the plugin lost its GUI). If the plugin
+                // already destroyed its GUI (`was_destroyed = true`), do NOT call `destroy` again.
+                if self.host.gui_destroyed.swap(false, Ordering::Relaxed) {
+                    g.created = false;
+                    g.visible = false;
+                    if let Some(w) = g.window.take() {
+                        w.close();
+                    }
+                } else {
+                    GuiLink::destroy(&mut g);
+                }
             } else if let Some(vt) = GuiLink::vt(&g) {
                 if self.host.gui_show.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.show
@@ -311,11 +350,49 @@ impl GuiLink {
                 }
             }
         }
+        // Pump `clap.timer-support` timers and `clap.posix-fd-support` FDs on the main thread.
+        self.pump_timers_and_fds(&g);
         drop(g);
         let mut e = self.host.edits.lock().unwrap_or_else(PoisonError::into_inner);
         let out = e.clone();
         e.clear();
         out
+    }
+
+    fn pump_timers_and_fds(&self, g: &GuiInner) {
+        if !g.alive {
+            return;
+        }
+        // SAFETY: `timer` is null or the plugin's static extension vtable, valid while `alive`.
+        if let Some(on_timer) = unsafe { g.timer.as_ref() }.and_then(|t| t.on_timer) {
+            let now = Instant::now();
+            let due: Vec<u32> = {
+                let mut timers = self.host.timers.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut out = Vec::new();
+                for t in timers.iter_mut() {
+                    if now >= t.next {
+                        t.next = now + t.period;
+                        out.push(t.id);
+                    }
+                }
+                out
+            };
+            for id in due {
+                // SAFETY: live plugin, main thread, registered timer id.
+                unsafe { on_timer(g.plugin, id) };
+            }
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `posix_fd` is null or the plugin's static extension vtable, valid while `alive`.
+            if let Some(on_fd) = unsafe { g.posix_fd.as_ref() }.and_then(|p| p.on_fd) {
+                let entries: Vec<(i32, clap_posix_fd_flags)> =
+                    self.host.fds.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.fd, e.flags)).collect();
+                if !entries.is_empty() {
+                    poll_posix_fds(g.plugin, on_fd, &entries);
+                }
+            }
+        }
     }
 
     /// Called by the instance before it destroys the plugin.
@@ -332,5 +409,64 @@ impl GuiLink {
             }
         }
         g.alive = false;
+    }
+}
+
+#[cfg(unix)]
+fn poll_posix_fds(
+    plugin: *const clap_plugin,
+    on_fd: unsafe extern "C" fn(*const clap_plugin, i32, clap_posix_fd_flags),
+    entries: &[(i32, clap_posix_fd_flags)],
+) {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x0001;
+    const POLLOUT: i16 = 0x0004;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let mut pfds: Vec<PollFd> = entries
+        .iter()
+        .map(|&(fd, flags)| {
+            let mut ev = 0i16;
+            if flags & CLAP_POSIX_FD_READ != 0 {
+                ev |= POLLIN;
+            }
+            if flags & CLAP_POSIX_FD_WRITE != 0 {
+                ev |= POLLOUT;
+            }
+            PollFd { fd, events: ev, revents: 0 }
+        })
+        .collect();
+    // SAFETY: `pfds` is valid for `pfds.len()` entries; timeout 0 is non-blocking.
+    let ready = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as std::ffi::c_ulong, 0) };
+    if ready <= 0 {
+        return;
+    }
+    for pfd in &pfds {
+        if pfd.revents == 0 {
+            continue;
+        }
+        let mut out = 0u32;
+        if pfd.revents & POLLIN != 0 {
+            out |= CLAP_POSIX_FD_READ;
+        }
+        if pfd.revents & POLLOUT != 0 {
+            out |= CLAP_POSIX_FD_WRITE;
+        }
+        if pfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            out |= CLAP_POSIX_FD_ERROR;
+        }
+        if out != 0 {
+            // SAFETY: live plugin, main thread, registered fd.
+            unsafe { on_fd(plugin, pfd.fd, out) };
+        }
     }
 }

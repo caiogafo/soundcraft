@@ -161,10 +161,16 @@ fn mute_on_a_selected_clip_mutes_every_selected_clip() {
     let mut h = demo();
     select_all_of(&mut h, &["Kick", "Snare"]);
 
-    kick_menu(&mut h, "Mute/Unmute");
+    kick_menu(&mut h, "Mute");
 
-    let s = h.state().engine.session();
-    let clips: Vec<_> = s.tracks.iter().filter(|t| t.name == "Kick" || t.name == "Snare").flat_map(|t| t.clips()).collect();
-    assert!(clips.len() > 2);
-    assert!(clips.iter().all(|c| c.muted), "every selected clip should be muted");
+    let clips_muted = |h: &Harness<'_, SoundApp>| -> Vec<bool> {
+        h.state().engine.session().tracks.iter().filter(|t| t.name == "Kick" || t.name == "Snare").flat_map(|t| t.clips()).map(|c| c.muted).collect()
+    };
+    let muted = clips_muted(&h);
+    assert!(muted.len() > 2);
+    assert!(muted.iter().all(|&m| m), "every selected clip should be muted");
+
+    // Once muted, the menu dynamically offers "Unmute" instead of "Mute".
+    kick_menu(&mut h, "Unmute");
+    assert!(clips_muted(&h).iter().all(|&m| !m), "every selected clip should be unmuted");
 }

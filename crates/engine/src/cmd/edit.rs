@@ -418,19 +418,20 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "edit.clear", p)?;
     let range = range_param(e, "edit.clear", p)?;
     let ids = clip_ids_param(e, p);
     let sh = shuffle(e.session());
+    if range.is_empty() && !ids.is_empty() {
+        let s = e.session_mut();
+        let n = ops::remove_clips(s, &ids, sh);
+        s.edit.selected_clips.clear();
+        return Ok(json!({"removed": n}));
+    }
+    let tracks = tracks_required(e, "edit.clear", p)?;
     let s = e.session_mut();
     let mut n = 0;
-    if range.is_empty() && !ids.is_empty() {
-        n = ops::remove_clips(s, &ids, sh);
-        s.edit.selected_clips.clear();
-    } else {
-        for t in &tracks {
-            n += ops::clear_range(s, *t, range, sh).len();
-        }
+    for t in &tracks {
+        n += ops::clear_range(s, *t, range, sh).len();
     }
     Ok(json!({"removed": n}))
 }
@@ -948,22 +949,37 @@ pub(super) fn strip_names(cmd: &str, p: &Value) -> Result<Option<crate::io::Stri
     Ok(Some(StripNames { name, number: number.unwrap_or(d.number), zeros: zeros.and_then(|z| usize::try_from(z).ok()).unwrap_or(d.zeros), suffix }))
 }
 
-fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
-    let shape = match p.get("shape") {
-        None => FadeShape::EqualPower,
+fn parse_fade_shape(p: &Value, key: &str, default: FadeShape) -> Result<FadeShape> {
+    match p.get(key) {
+        None => Ok(default),
         Some(v) => v
             .as_str()
             .and_then(FadeShape::from_id)
-            .ok_or_else(|| bad("edit.fades_create", "shape must be linear|equal power|s-curve|exponential|logarithmic"))?,
+            .ok_or_else(|| bad("edit.fades_create", "shape must be linear|equal power|s-curve|exponential|logarithmic")),
+    }
+}
+
+fn parse_fade_curvature(p: &Value, key: &str, default: f32) -> Result<f32> {
+    match p.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+            .map(|v| v as f32)
+            .ok_or_else(|| bad("edit.fades_create", "curvature must be a finite number from -1 to 1")),
+    }
+}
+
+fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
+    let shape = parse_fade_shape(p, "shape", FadeShape::EqualPower)?;
+    let out_shape = parse_fade_shape(p, "out_shape", shape)?;
+    let curvature = parse_fade_curvature(p, "curvature", 0.0)?;
+    let out_curvature = parse_fade_curvature(p, "out_curvature", curvature)?;
+    let length_opt = match p.get("length") {
+        None => None,
+        Some(v) => Some(v.as_i64().filter(|len| *len > 0).ok_or_else(|| bad("edit.fades_create", "length must be a positive sample count"))?),
     };
     if p.get("clip").is_some() || p.get("side").is_some() {
-        let curvature = match p.get("curvature") {
-            None => 0.0,
-            Some(value) => value
-                .as_f64()
-                .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
-                .ok_or_else(|| bad("edit.fades_create", "curvature must be a finite number from -1 to 1"))? as f32,
-        };
         if ["track", "tracks", "clips", "start", "end"].iter().any(|key| p.get(key).is_some()) {
             return Err(bad("edit.fades_create", "clip fades cannot also specify tracks or an edit range"));
         }
@@ -973,17 +989,20 @@ fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
             Some("out") => false,
             _ => return Err(bad("edit.fades_create", "side must be in or out")),
         };
-        let length = p
-            .get("length")
-            .and_then(Value::as_i64)
-            .filter(|len| *len > 0)
-            .ok_or_else(|| bad("edit.fades_create", "length must be a positive sample count"))?;
+        if let Some(target_edge) = p.get("move_edge").and_then(Value::as_i64) {
+            if ops::slide_fade(e.session_mut(), id, fade_in, target_edge) {
+                return Ok(json!({"fades": 1}));
+            }
+            return Err(bad("edit.fades_create", "clip or fade not found"));
+        }
+        let length = length_opt.ok_or_else(|| bad("edit.fades_create", "length must be a positive sample count"))?;
         let (_, clip) = e.session().find_clip(id).ok_or_else(|| bad("edit.fades_create", "clip not found"))?;
         let available = clip.length.min(clip.end().saturating_sub(clip.start));
         if available <= 0 {
             return Err(bad("edit.fades_create", "clip has no length"));
         }
-        let fade = Fade { len: length.min(available), shape, curvature };
+        let (s_shape, s_curv) = if fade_in { (shape, curvature) } else { (out_shape, out_curvature) };
+        let fade = Fade { len: length.min(available), shape: s_shape, curvature: s_curv };
         let clip = e.session_mut().find_clip_mut(id).ok_or_else(|| bad("edit.fades_create", "clip not found"))?;
         if fade_in {
             clip.fade_in = fade;
@@ -992,13 +1011,78 @@ fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         return Ok(json!({"fades": 1}));
     }
-    if p.get("curvature").is_some() {
-        return Err(bad("edit.fades_create", "curvature requires a clip and side"));
+    let placement = match str_param(p, "placement") {
+        None | Some("centered") => ops::FadePlacement::Centered,
+        Some("pre") | Some("pre-splice") => ops::FadePlacement::PreSplice,
+        Some("post") | Some("post-splice") => ops::FadePlacement::PostSplice,
+        _ => return Err(bad("edit.fades_create", "placement must be pre|centered|post")),
+    };
+    let r = range_param(e, "edit.fades_create", p)?;
+    let default_len = (e.session().sample_rate.hz() as i64 / 10).max(1);
+    let opts = ops::FadeCreateOptions { in_shape: shape, out_shape, in_curvature: curvature, out_curvature, length: length_opt, placement };
+    if r.is_empty() && !e.session().edit.selected_clips.is_empty() {
+        let ids = e.session().edit.selected_clips.clone();
+        let s = e.session_mut();
+        let mut n = 0;
+        for id in ids {
+            if let Some(c) = s.find_clip_mut(id)
+                && c.length > 0
+            {
+                let mut updated = false;
+                if c.fade_in.len > 0 {
+                    let len = opts.length.unwrap_or(c.fade_in.len).min(c.length).max(1);
+                    c.fade_in = Fade { len, shape: opts.in_shape, curvature: opts.in_curvature };
+                    updated = true;
+                }
+                if c.fade_out.len > 0 {
+                    let len = opts.length.unwrap_or(c.fade_out.len).min(c.length).max(1);
+                    c.fade_out = Fade { len, shape: opts.out_shape, curvature: opts.out_curvature };
+                    updated = true;
+                }
+                if !updated {
+                    let l = opts.length.unwrap_or(default_len).min((c.length / 2).max(1));
+                    c.fade_in = Fade { len: l, shape: opts.in_shape, curvature: opts.in_curvature };
+                    c.fade_out = Fade { len: l, shape: opts.out_shape, curvature: opts.out_curvature };
+                    updated = true;
+                }
+                if updated {
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            return Ok(json!({"fades": n}));
+        }
     }
     let tracks = tracks_required(e, "edit.fades_create", p)?;
-    let r = range_param(e, "edit.fades_create", p)?;
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::create_fades(s, *t, r, shape)).sum();
+    let mut n: usize = tracks.iter().map(|t| ops::create_fades_with_options(s, *t, r, opts)).sum();
+    if n == 0 && r.is_empty() {
+        // Insertion point with no drag range: create a fade at the clip start/end or crossfade at a boundary under the cursor.
+        let len = opts.length.unwrap_or(default_len);
+        let at = r.start;
+        for t in &tracks {
+            let half = (len / 2).max(1);
+            let probe = soundcraft_time::Range::new(at.saturating_sub(half), at.saturating_add(half));
+            let made = ops::create_fades_with_options(s, *t, probe, opts);
+            if made > 0 {
+                n += made;
+                continue;
+            }
+            if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut())
+                && let Some(c) = pl.clips.iter_mut().find(|c| c.range().contains(at) || c.start == at || c.end() == at)
+                && c.length > 0
+            {
+                let l = len.min(c.length).max(1);
+                if at.saturating_sub(c.start) <= c.end().saturating_sub(at) {
+                    c.fade_in = Fade { len: l, shape: opts.in_shape, curvature: opts.in_curvature };
+                } else {
+                    c.fade_out = Fade { len: l, shape: opts.out_shape, curvature: opts.out_curvature };
+                }
+                n += 1;
+            }
+        }
+    }
     if n == 0 {
         return Err(bad("edit.fades_create", "the selection must cover a clip start, end or the boundary between two clips"));
     }
@@ -1006,6 +1090,21 @@ fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn fades_delete(e: &mut Engine, p: &Value) -> Result<Value> {
+    if p.get("clip").is_some() || p.get("side").is_some() {
+        let id = p.get("clip").and_then(Value::as_u64).map(soundcraft_model::ClipId).ok_or_else(|| bad("edit.fades_delete", "clip must be an id"))?;
+        let side = str_param(p, "side").unwrap_or("both");
+        let clip = e.session_mut().find_clip_mut(id).ok_or_else(|| bad("edit.fades_delete", "clip not found"))?;
+        let mut n = 0;
+        if matches!(side, "in" | "both") && clip.fade_in.len > 0 {
+            clip.fade_in = Fade::default();
+            n += 1;
+        }
+        if matches!(side, "out" | "both") && clip.fade_out.len > 0 {
+            clip.fade_out = Fade::default();
+            n += 1;
+        }
+        return Ok(json!({"deleted": n}));
+    }
     let tracks = tracks_required(e, "edit.fades_delete", p)?;
     let r = range_param(e, "edit.fades_delete", p)?;
     let s = e.session_mut();

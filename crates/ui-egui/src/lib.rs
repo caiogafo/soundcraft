@@ -67,6 +67,61 @@ use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_
 pub use services::Services;
 pub use state::{DragSource, MainWindow};
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FadePreset {
+    pub shape: String,
+    pub out_shape: String,
+    pub curvature: f32,
+    pub out_curvature: f32,
+    pub link: bool,
+    pub placement: String,
+    pub length_samples: i64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LastFadeSettings {
+    pub shape: String,
+    pub out_shape: String,
+    pub curvature: f32,
+    pub out_curvature: f32,
+    pub link: bool,
+    pub placement: String,
+    pub length_samples: i64,
+    pub active_preset: Option<usize>,
+    pub presets: [FadePreset; 5],
+}
+
+impl Default for LastFadeSettings {
+    fn default() -> Self {
+        let p = |shape: &str, out_shape: &str, curvature: f32, out_curvature: f32, ms: i64| FadePreset {
+            shape: shape.into(),
+            out_shape: out_shape.into(),
+            curvature,
+            out_curvature,
+            link: shape == out_shape && (curvature - out_curvature).abs() < 1e-4,
+            placement: "centered".into(),
+            length_samples: ms * 48,
+        };
+        Self {
+            shape: "equal power".into(),
+            out_shape: "equal power".into(),
+            curvature: 0.0,
+            out_curvature: 0.0,
+            link: true,
+            placement: "centered".into(),
+            length_samples: 4800,
+            active_preset: Some(0),
+            presets: [
+                p("equal power", "equal power", 0.0, 0.0, 100),
+                p("linear", "linear", 0.0, 0.0, 100),
+                p("s-curve", "s-curve", 0.0, 0.0, 250),
+                p("equal power", "equal power", 0.0, 0.0, 500),
+                p("exponential", "logarithmic", 0.0, 0.0, 1000),
+            ],
+        }
+    }
+}
+
 /// UI state (serde, so agents can read and set it).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -100,6 +155,12 @@ pub struct UiState {
     pub memory_selected: Vec<u32>,
     #[serde(skip)]
     pub memory_scroll_to: Option<usize>,
+    /// Currently selected fade on the timeline `(clip_id, is_fade_in)`, if any.
+    #[serde(skip)]
+    pub selected_fade: Option<(soundcraft_model::ClipId, bool)>,
+    /// Last saved Fades dialog settings & user presets (1..5), always reused by Ctrl+F and F.
+    #[serde(default)]
+    pub last_fades: LastFadeSettings,
     pub show_transport: bool,
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
@@ -136,7 +197,19 @@ pub struct UiState {
     pub show_midi_keyboard: bool,
     pub show_workspace: bool,
     pub show_configurations: bool,
+    #[serde(default)]
+    pub show_hardware_setup: bool,
     pub show_playback_engine: bool,
+    #[serde(default)]
+    pub show_disk_allocation: bool,
+    #[serde(default)]
+    pub show_peripherals: bool,
+    #[serde(default)]
+    pub show_video_sync_offset: bool,
+    #[serde(default)]
+    pub show_click_countoff: bool,
+    #[serde(skip)]
+    pub show_setup_position: Option<String>,
     /// Setup › Preferences. The selected page is kept per machine; the search and staged values
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
     pub show_preferences: bool,
@@ -144,6 +217,9 @@ pub struct UiState {
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
+    /// User-editable per-machine Preferences values across all Preferences pages.
+    #[serde(default)]
+    pub pref_values: preferences::PreferenceValues,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
@@ -171,6 +247,9 @@ pub struct UiState {
     pub video_burn_in: bool,
     pub workspace_dir: String,
     pub configurations: Vec<(String, Value)>,
+    /// User-added extra VST3/CLAP plugin search folders, persisted per machine.
+    #[serde(default)]
+    pub custom_plugin_dirs: Vec<String>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
     /// Per-user Gemini API key stored locally in preferences so each user uses their own account.
@@ -207,6 +286,8 @@ impl Default for UiState {
             memory_anchor: None,
             memory_selected: Vec::new(),
             memory_scroll_to: None,
+            selected_fade: None,
+            last_fades: LastFadeSettings::default(),
             show_transport: false,
             show_memory_locations: false,
             show_big_counter: false,
@@ -235,12 +316,19 @@ impl Default for UiState {
             show_midi_keyboard: false,
             show_workspace: false,
             show_configurations: false,
+            show_hardware_setup: false,
             show_playback_engine: false,
+            show_disk_allocation: false,
+            show_peripherals: false,
+            show_video_sync_offset: false,
+            show_click_countoff: false,
+            show_setup_position: None,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
+            pref_values: preferences::PreferenceValues::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             mix_separate: false,
             show_io_setup: false,
@@ -260,6 +348,7 @@ impl Default for UiState {
             video_burn_in: false,
             workspace_dir: String::new(),
             configurations: Vec::new(),
+            custom_plugin_dirs: Vec::new(),
             language: localization::Language::default(),
             gemini_api_key: String::new(),
             theme: theme::ThemeMode::Dark,
@@ -292,6 +381,7 @@ pub struct MeterDisplay {
     pub hold_age: f32,
     pub clip: bool,
     pub gr: f32,
+    pub slot_gr: [f32; 10],
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
@@ -304,6 +394,7 @@ pub enum Gesture {
     TrimStart { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
     TrimEnd { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
     Fade { clip: soundcraft_model::ClipId, track: TrackId, fade_in: bool, to: Samples },
+    MoveFade { clip: soundcraft_model::ClipId, track: TrackId, fade_in: bool, grab_at: Samples, orig_edge: Samples, to_edge: Samples },
     FadeCurve { clip: soundcraft_model::ClipId, fade_in: bool, curvature: f32, anchor: (f32, f32), height: f32 },
     Scrub { last: Samples },
     Fader { track: TrackId, start_db: f32 },

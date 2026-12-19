@@ -133,10 +133,84 @@ const SUB_BLOCKS: usize = 30; // 3 s of 100 ms sub-blocks
 const HIST_MIN: f32 = -70.0;
 const HIST_STEP: f32 = 0.05;
 const HIST_BINS: usize = 1800; // -70 .. +20 LUFS
-const TP_PHASES: usize = 4;
-const TP_TAPS: usize = 12;
+pub(crate) const TP_PHASES: usize = 4;
+pub(crate) const TP_TAPS: usize = 12;
 
-/// ITU-R BS.1770 / EBU R128 loudness meter.
+/// Builds the 4-phase 12-tap Blackman-windowed sinc interpolation table used for ITU-R BS.1770
+/// 4× true-peak detection.
+pub(crate) fn true_peak_coefs() -> [[f32; TP_PHASES]; TP_TAPS] {
+    let mut tp_coefs = [[0.0f32; TP_PHASES]; TP_TAPS];
+    let total = TP_TAPS * TP_PHASES;
+    let center = (total as f64 - 1.0) / 2.0;
+    for i in 0..total {
+        let t = (i as f64 - center) / TP_PHASES as f64;
+        let sinc = if t.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
+        let x = i as f64 / (total as f64 - 1.0);
+        let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * x).cos() + 0.08 * (4.0 * std::f64::consts::PI * x).cos();
+        if let Some(slot) = tp_coefs.get_mut(i / TP_PHASES).and_then(|tap| tap.get_mut(i % TP_PHASES)) {
+            *slot = (sinc * w) as f32;
+        }
+    }
+    for p in 0..TP_PHASES {
+        let s: f32 = tp_coefs.iter().filter_map(|tap| tap.get(p)).sum();
+        if s.abs() > 1e-6 {
+            tp_coefs.iter_mut().filter_map(|tap| tap.get_mut(p)).for_each(|c| *c /= s);
+        }
+    }
+    tp_coefs
+}
+
+/// Zero-allocation per-channel ITU-R BS.1770 4× sinc true-peak detector.
+#[derive(Debug, Clone)]
+pub(crate) struct TruePeakDetector {
+    coefs: [[f32; TP_PHASES]; TP_TAPS],
+    hist: Vec<[f32; 2 * TP_TAPS]>,
+    pos: Vec<usize>,
+}
+
+impl TruePeakDetector {
+    pub(crate) fn new(channels: usize) -> Self {
+        let ch = channels.clamp(1, crate::util::MAX_CHANNELS);
+        Self { coefs: true_peak_coefs(), hist: vec![[0.0; 2 * TP_TAPS]; ch], pos: vec![0; ch] }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.hist.iter_mut().for_each(|h| *h = [0.0; 2 * TP_TAPS]);
+        self.pos.iter_mut().for_each(|p| *p = 0);
+    }
+
+    /// Feeds one sample on `channel` and returns the instantaneous 4× oversampled true peak.
+    #[inline]
+    pub(crate) fn sample(&mut self, channel: usize, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        let (Some(h), Some(pos)) = (self.hist.get_mut(channel), self.pos.get_mut(channel)) else {
+            return x.abs();
+        };
+        *pos = (*pos + TP_TAPS - 1) % TP_TAPS;
+        let p = *pos;
+        for slot in [p, p + TP_TAPS] {
+            if let Some(v) = h.get_mut(slot) {
+                *v = x;
+            }
+        }
+        let Some(w) = h.get(p..p + TP_TAPS).and_then(|w| <&[f32; TP_TAPS]>::try_from(w).ok()) else {
+            return x.abs();
+        };
+        let mut y = [-0.0f32; TP_PHASES];
+        for (cs, s) in self.coefs.iter().zip(w) {
+            for (acc, k) in y.iter_mut().zip(cs) {
+                *acc += k * s;
+            }
+        }
+        let mut peak = x.abs();
+        for v in y {
+            peak = peak.max(v.abs());
+        }
+        peak
+    }
+}
+
+/// ITU-R BS.1770 / EBU R128 loudness meter (Momentary, Short-Term, Integrated, LRA & 4× True Peak).
 #[derive(Debug, Clone)]
 pub struct LoudnessMeter {
     sr: f32,
@@ -150,11 +224,14 @@ pub struct LoudnessMeter {
     sub_filled: usize,
     hist_count: Vec<u64>,
     hist_energy: Vec<f64>,
+    st_hist_count: Vec<u64>,
+    st_hist_energy: Vec<f64>,
     tp_coefs: [[f32; TP_PHASES]; TP_TAPS],
     tp_hist: Vec<[f32; 2 * TP_TAPS]>,
     tp_pos: Vec<usize>,
     true_peak: f32,
     max_momentary: f32,
+    max_short_term: f32,
 }
 
 /// Loudness from mean-square energy (BS.1770 eq. 2).
@@ -197,25 +274,7 @@ impl LoudnessMeter {
         let channels = channels.clamp(1, crate::util::MAX_CHANNELS);
         let weights = if channels == 6 { vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41] } else { vec![1.0; channels] };
         let [c1, c2] = k_weighting(sr);
-        // Interpolation filter: windowed sinc at the original Nyquist, split into 4 phases.
-        let mut tp_coefs = [[0.0f32; TP_PHASES]; TP_TAPS];
-        let total = TP_TAPS * TP_PHASES;
-        let center = (total as f64 - 1.0) / 2.0;
-        for i in 0..total {
-            let t = (i as f64 - center) / TP_PHASES as f64;
-            let sinc = if t.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
-            let x = i as f64 / (total as f64 - 1.0);
-            let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * x).cos() + 0.08 * (4.0 * std::f64::consts::PI * x).cos();
-            if let Some(slot) = tp_coefs.get_mut(i / TP_PHASES).and_then(|tap| tap.get_mut(i % TP_PHASES)) {
-                *slot = (sinc * w) as f32;
-            }
-        }
-        for p in 0..TP_PHASES {
-            let s: f32 = tp_coefs.iter().filter_map(|tap| tap.get(p)).sum();
-            if s.abs() > 1e-6 {
-                tp_coefs.iter_mut().filter_map(|tap| tap.get_mut(p)).for_each(|c| *c /= s);
-            }
-        }
+        let tp_coefs = true_peak_coefs();
         Self {
             sr,
             weights,
@@ -228,11 +287,14 @@ impl LoudnessMeter {
             sub_filled: 0,
             hist_count: vec![0; HIST_BINS],
             hist_energy: vec![0.0; HIST_BINS],
+            st_hist_count: vec![0; HIST_BINS],
+            st_hist_energy: vec![0.0; HIST_BINS],
             tp_coefs,
             tp_hist: vec![[0.0; 2 * TP_TAPS]; channels],
             tp_pos: vec![0; channels],
             true_peak: 0.0,
             max_momentary: MIN_DB,
+            max_short_term: MIN_DB,
         }
     }
 
@@ -259,10 +321,13 @@ impl LoudnessMeter {
         self.sub_filled = 0;
         self.hist_count.iter_mut().for_each(|v| *v = 0);
         self.hist_energy.iter_mut().for_each(|v| *v = 0.0);
+        self.st_hist_count.iter_mut().for_each(|v| *v = 0);
+        self.st_hist_energy.iter_mut().for_each(|v| *v = 0.0);
         self.tp_hist.iter_mut().for_each(|h| *h = [0.0; 2 * TP_TAPS]);
         self.tp_pos.iter_mut().for_each(|p| *p = 0);
         self.true_peak = 0.0;
         self.max_momentary = MIN_DB;
+        self.max_short_term = MIN_DB;
     }
 
     /// Feeds planar audio. Channels beyond the meter's channel count are ignored.
@@ -337,6 +402,18 @@ impl LoudnessMeter {
                 }
             }
         }
+        if self.sub_filled >= SUB_BLOCKS {
+            let zs = self.recent_energy(SUB_BLOCKS);
+            let ls = lufs(zs);
+            self.max_short_term = self.max_short_term.max(ls);
+            if ls > HIST_MIN {
+                let bin = (((ls - HIST_MIN) / HIST_STEP) as usize).min(HIST_BINS - 1);
+                if let (Some(c), Some(e)) = (self.st_hist_count.get_mut(bin), self.st_hist_energy.get_mut(bin)) {
+                    *c += 1;
+                    *e += zs;
+                }
+            }
+        }
     }
 
     /// Mean energy of the last `n` completed 100 ms sub-blocks.
@@ -366,6 +443,56 @@ impl LoudnessMeter {
     /// Highest momentary loudness seen.
     pub fn max_momentary_lufs(&self) -> f32 {
         self.max_momentary
+    }
+
+    /// Highest 3 s short-term loudness seen.
+    pub fn max_short_term_lufs(&self) -> f32 {
+        self.max_short_term
+    }
+
+    /// EBU Tech 3342 Loudness Range (LRA) in LU (95th − 10th percentile of gated 3 s blocks).
+    pub fn loudness_range_lu(&self) -> f32 {
+        let (mut n, mut e) = (0u64, 0.0f64);
+        for (c, s) in self.st_hist_count.iter().zip(&self.st_hist_energy) {
+            n += c;
+            e += s;
+        }
+        if n < 2 {
+            return 0.0;
+        }
+        // EBU Tech 3342 uses a -20 LU relative gate for LRA.
+        let rel_gate = lufs(e / n as f64) - 20.0;
+        let mut total = 0u64;
+        for (i, &c) in self.st_hist_count.iter().enumerate() {
+            let center = HIST_MIN + (i as f32 + 0.5) * HIST_STEP;
+            if center > rel_gate {
+                total += c;
+            }
+        }
+        if total < 2 {
+            return 0.0;
+        }
+        let target_lo = ((total as f64) * 0.10).ceil() as u64;
+        let target_hi = ((total as f64) * 0.95).ceil() as u64;
+        let (mut acc, mut lo, mut hi) = (0u64, None, None);
+        for (i, &c) in self.st_hist_count.iter().enumerate() {
+            let center = HIST_MIN + (i as f32 + 0.5) * HIST_STEP;
+            if center <= rel_gate || c == 0 {
+                continue;
+            }
+            acc += c;
+            if lo.is_none() && acc >= target_lo {
+                lo = Some(center);
+            }
+            if hi.is_none() && acc >= target_hi {
+                hi = Some(center);
+                break;
+            }
+        }
+        match (lo, hi) {
+            (Some(a), Some(b)) => (b - a).max(0.0),
+            _ => 0.0,
+        }
     }
 
     /// Gated integrated loudness (absolute gate -70 LUFS, relative gate -10 LU), LUFS.

@@ -76,6 +76,19 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 invalid_fade = true;
             }
         }
+        Some(Gesture::MoveFade { clip, fade_in, grab_at, orig_edge, to_edge, .. }) => {
+            let delta = snap(&s, at) - *grab_at;
+            let target = orig_edge.saturating_add(delta).max(0);
+            if target != *to_edge {
+                *to_edge = target;
+                let key = format!("move_fade:{}:{}", clip.0, *fade_in);
+                let _ = app.engine.execute_merged(
+                    "edit.fades_create",
+                    &json!({"clip": clip.0, "side": if *fade_in { "in" } else { "out" }, "move_edge": target}),
+                    &key,
+                );
+            }
+        }
         Some(Gesture::FadeCurve { clip, fade_in, curvature, anchor, height }) => {
             if let Some((_, c)) = s.find_clip(*clip).filter(|(_, c)| c.length > 0) {
                 let fade = if *fade_in { c.fade_in } else { c.fade_out };
@@ -233,6 +246,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
                 );
             }
         }
+        Some(Gesture::MoveFade { .. }) => {}
         Some(Gesture::FadeCurve { clip, fade_in, curvature, anchor, height }) => {
             if let Some((_, c)) = s.find_clip(clip).filter(|(_, c)| c.length > 0) {
                 let fade = if fade_in { c.fade_in } else { c.fade_out };

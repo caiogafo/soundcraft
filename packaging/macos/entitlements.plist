@@ -9,5 +9,9 @@
        even after the user grants microphone access (NSMicrophoneUsageDescription). -->
   <key>com.apple.security.device.audio-input</key>
   <true/>
+  <!-- Third-party plugins: signed VST3 and CLAP bundles carry their own developer Team IDs;
+       the hardened runtime refuses dlopen on them unless library validation is disabled. -->
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
 </dict>
 </plist>

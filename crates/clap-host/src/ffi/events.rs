@@ -14,6 +14,7 @@ pub(crate) enum Event {
     Param {
         time: u32,
         id: u32,
+        cookie: usize,
         value: f64,
     },
     NoteOn {
@@ -72,10 +73,10 @@ impl RawEvent {
             flags: 0,
         };
         match *e {
-            Event::Param { time, id, value } => RawEvent::Param(clap_event_param_value {
+            Event::Param { time, id, cookie, value } => RawEvent::Param(clap_event_param_value {
                 header: header(size_of::<clap_event_param_value>(), CLAP_EVENT_PARAM_VALUE, time),
                 param_id: id,
-                cookie: std::ptr::null_mut(),
+                cookie: cookie as *mut c_void,
                 note_id: -1,
                 port_index: -1,
                 channel: -1,

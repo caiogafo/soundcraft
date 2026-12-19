@@ -19,16 +19,18 @@ use soundcraft_dsp::Transport;
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError, mpsc};
 use std::time::Duration;
 use vst3::Steinberg::Vst::{self as sv};
 use vst3::Steinberg::Vst::{
-    IAudioProcessorTrait, IComponentHandlerTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IEventListTrait,
-    IHostApplicationTrait, IMidiMappingTrait, IParamValueQueueTrait, IParameterChangesTrait,
+    IAudioProcessorTrait, IComponentHandler2Trait, IComponentHandlerTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait,
+    IEventListTrait, IHostApplicationTrait, IMidiMappingTrait, IParamValueQueueTrait, IParameterChangesTrait, IPlugInterfaceSupportTrait,
 };
 use vst3::Steinberg::{self as sb};
-use vst3::Steinberg::{FUnknown, IBStreamTrait, IPlugFrameTrait, IPlugViewTrait, IPluginBaseTrait, IPluginFactory2Trait, IPluginFactoryTrait};
+use vst3::Steinberg::{
+    FUnknown, IBStreamTrait, IPlugFrameTrait, IPlugViewTrait, IPluginBaseTrait, IPluginFactory2Trait, IPluginFactory3Trait, IPluginFactoryTrait,
+};
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
 mod editor;
@@ -116,8 +118,13 @@ mod window;
 #[path = "ffi/window/windows.rs"]
 mod window;
 
+/// Linux / BSD X11 host window (loads `libX11.so.6` dynamically; works on X11 and XWayland).
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+#[path = "ffi/window/linux.rs"]
+mod window;
+
 /// Other platforms: no editor windows yet (opening reports "unsupported").
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, all(unix, not(any(target_os = "macos", target_os = "android"))))))]
 #[path = "ffi/window/other.rs"]
 mod window;
 

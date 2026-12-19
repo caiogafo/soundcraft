@@ -155,7 +155,7 @@ fn services() -> Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
             let d = rfd::FileDialog::new();
             let d = match purpose {
-                "session.open" => d.add_filter("SoundCraft Session", &["scraft", "ptx"]),
+                "session.open" => d.add_filter("SoundCraft / Pro Tools Session", &["scraft", "ptx", "ptf"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
                 "file.import_video" => d.add_filter("Video", &["mov", "mp4", "m4v", "mkv", "avi", "webm", "mxf", "mpg", "mpeg"]),
                 _ => d.add_filter("Audio", craft_audio::DECODE_EXTENSIONS),
@@ -193,7 +193,28 @@ fn app_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(png).map_err(|e| log::warn!("app icon: {e}")).ok()
 }
 
+fn maybe_probe_plugin() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().and_then(|s| s.to_str()) == Some("--probe-plugin")
+        && let (Some(fmt), Some(path)) = (args.get(1).and_then(|s| s.to_str()), args.get(2))
+    {
+        match soundcraft_engine::probe_plugin_bundle(fmt, std::path::Path::new(path)) {
+            Ok(json) => {
+                println!("{json}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    // Isolated child-process plugin scanner (`--probe-plugin <vst3|clap> <path>`): runs before
+    // logging, audio or UI so a misbehaving plugin cannot crash the main SoundCraft process.
+    maybe_probe_plugin();
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     #[cfg(windows)]
     if let Some(result) = craft_update::self_update::finish(&soundcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
@@ -233,6 +254,11 @@ fn main() -> eframe::Result {
         engine.session_mut().edit.flags.insert(key.to_string());
     }
     let prefs = load_prefs(&env).unwrap_or_default();
+    let cache_dir = env.prefs_enabled().then(|| env.config_dir.clone()).flatten();
+    soundcraft_engine::configure_plugin_scanners(std::env::current_exe().ok(), cache_dir);
+    for dir in &prefs.custom_plugin_dirs {
+        let _ = engine.execute("engine.plugin_dirs", &serde_json::json!({"add": dir}));
+    }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SoundCraft")

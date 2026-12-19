@@ -46,7 +46,9 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
         return;
     }
     if occupied {
-        if ui.button(crate::localization::text("Bypass")).clicked() {
+        let is_bypassed =
+            app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref).is_some_and(|ins| ins.bypass);
+        if ui.button(crate::localization::text(if is_bypassed { "Unbypass" } else { "Bypass" })).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
         if ui.button(crate::localization::text("no insert")).clicked() {
@@ -310,7 +312,7 @@ struct MenuPlugin {
 /// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments; returns the
 /// id picked. Each format is scanned asynchronously in the background when its submenu opens so
 /// hovering never blocks the UI thread.
-fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
+pub(crate) fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
     ui.menu_button(crate::localization::text("CLAP"), |ui| match soundcraft_clap_host::cached() {
         Some(cached) => {

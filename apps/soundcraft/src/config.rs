@@ -93,7 +93,8 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
             }
         }
     }
-    let state: soundcraft_ui_egui::UiState = serde_json::from_value(saved).map_err(|error| format!("Settings could not be restored: {error}"))?;
+    let mut state: soundcraft_ui_egui::UiState = serde_json::from_value(saved).map_err(|error| format!("Settings could not be restored: {error}"))?;
+    state.audio.sanitize_output_map();
     docking::validate(&state.docking)?;
     docking::validate_mix(&state.mix_docking)?;
     Ok(Some(state))

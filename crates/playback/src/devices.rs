@@ -52,6 +52,36 @@ impl AudioConfig {
     pub fn preset_50() -> Vec<Option<usize>> {
         vec![Some(0), Some(1), Some(2), None, Some(3), Some(4)]
     }
+
+    /// Normalizes identity mappings (`[Some(0), Some(1), ...]`) to `Vec::new()` and clears
+    /// corrupted mappings where multiple render channels target the same physical output (such
+    /// as `[Some(1), Some(1)]`) or every channel is muted.
+    pub fn sanitize_output_map(&mut self) {
+        if self.output_map.is_empty() {
+            return;
+        }
+        let is_identity = self.output_map.iter().enumerate().all(|(i, x)| *x == Some(i));
+        let all_muted = self.output_map.iter().all(Option::is_none);
+        let mut seen = 0u64;
+        let mut has_duplicate_or_oob = false;
+        for dest in self.output_map.iter().flatten() {
+            if *dest >= 64 || (seen & (1u64 << dest)) != 0 {
+                has_duplicate_or_oob = true;
+                break;
+            }
+            seen |= 1u64 << dest;
+        }
+        if is_identity || all_muted || has_duplicate_or_oob {
+            self.output_map.clear();
+        }
+    }
+
+    /// Returns [`AudioConfig::output_map`] after [`AudioConfig::sanitize_output_map`].
+    pub fn sanitized_output_map(&self) -> Vec<Option<usize>> {
+        let mut copy = self.clone();
+        copy.sanitize_output_map();
+        copy.output_map
+    }
 }
 
 /// One device as the settings window lists it.
@@ -218,11 +248,19 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            output_map: Vec::new(),
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
         assert_eq!(serde_json::from_str::<AudioConfig>("{}").unwrap(), AudioConfig::default());
         assert_eq!(serde_json::from_str::<AudioConfig>(r#"{"output":"X","unknown":1}"#).unwrap().output.as_deref(), Some("X"));
+
+        let mut dup = AudioConfig { output_map: vec![Some(1), Some(1)], ..Default::default() };
+        dup.sanitize_output_map();
+        assert!(dup.output_map.is_empty(), "duplicate physical output mapping [1, 1] resets to stereo identity");
+        let mut swapped = AudioConfig { output_map: vec![Some(1), Some(0)], ..Default::default() };
+        swapped.sanitize_output_map();
+        assert_eq!(swapped.output_map, vec![Some(1), Some(0)], "valid L/R swap is preserved");
     }
 
     /// Build a cpal configuration range for tests with a 64..1024-frame buffer.

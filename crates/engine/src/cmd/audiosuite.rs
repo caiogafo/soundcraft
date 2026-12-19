@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "AudioSuite Process",
         [],
         None,
-        "{process: <built-in plugin id (engine.plugins)> | normalize | reverse | invert | gain | duplicate | time_stretch | pitch_shift | varispeed | speed_ramp | signal_generator, params?: {..}, clips?, tracks?, start?, end?} — signal_generator fills start..end (default: the selection) with a new clip on each audio track in `tracks` (default: the selected tracks); speed_ramp takes change (0 slow down, 1 speed up), selection (0 fit to, 1 extend) and fades (1 on, 0 off)",
+        "{process: <plugin id (built-in, clap:, vst3:, au:)> | normalize | reverse | invert | gain | duplicate | time_stretch | pitch_shift | varispeed | speed_ramp | signal_generator, params?: {..}, state?: base64, clips?, tracks?, start?, end?} — signal_generator fills start..end (default: the selection) with a new clip on each audio track in `tracks` (default: the selected tracks); speed_ramp takes change (0 slow down, 1 speed up), selection (0 fit to, 1 extend) and fades (1 on, 0 off)",
         has_selection,
         process
     )]
@@ -41,8 +41,13 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         .and_then(Value::as_object)
         .map(|o| o.iter().filter_map(|(k, v)| v.as_f64().filter(|x| x.is_finite()).map(|x| (k.clone(), x as f32))).collect())
         .unwrap_or_default();
+    let state: Option<Vec<u8>> = match p.get("state") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(soundcraft_model::b64::decode(s).ok_or_else(|| bad("audiosuite.process", "`state` is not valid base64"))?),
+        Some(_) => return Err(bad("audiosuite.process", "`state` must be a base64 string or null")),
+    };
     let get = |k: &str, d: f32| params.iter().find(|(n, _)| n == k).map_or(d, |(_, v)| *v);
-    let known = soundcraft_dsp::plugin_info(&name).is_some()
+    let known = super::clap::plugin_info(&name).is_some()
         || matches!(
             name.as_str(),
             "normalize"
@@ -56,9 +61,6 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                 | "speed_ramp"
                 | "dc_offset_removal"
         );
-    if !known && soundcraft_mix::is_third_party(&name) {
-        return Err(bad("audiosuite.process", format!("`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)")));
-    }
     if !known {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
     }
@@ -125,7 +127,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             "varispeed" => soundcraft_dsp::offline::resample(&audio, sr.hz(), to),
             "speed_ramp" => soundcraft_dsp::offline::speed_ramp(&audio, change, selection, fades),
             plugin => {
-                apply(plugin, &params, &mut audio, srf)?;
+                apply(plugin, &params, state.as_deref(), &mut audio, srf)?;
                 audio
             }
         };
@@ -183,7 +185,7 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
         let frames = usize::try_from(r.len()).unwrap_or(0).min(crate::io::render_limit(channels));
         let clip_name = format!("{}-{}", t.name, short(name));
         let mut audio = vec![vec![0.0; frames]; channels];
-        apply(name, params, &mut audio, sr.as_f64() as f32)?;
+        apply(name, params, None, &mut audio, sr.as_f64() as f32)?;
         let s = e.session_mut();
         let src = crate::io::add_source(s, &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio }, None, FileFormat::Wav);
         let id = s.new_clip_id();
@@ -196,10 +198,19 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
     Ok(json!({"processed": clips.len(), "process": name, "clips": clips}))
 }
 
-/// Run plugin `id` with `params` over `audio`, in place.
-fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32) -> Result<()> {
-    let Some(mut pl) = soundcraft_dsp::create(id) else { return Err(bad("audiosuite.process", format!("cannot create `{id}`"))) };
-    pl.prepare(srf, 1024, audio.len().max(1));
+/// Run built-in or third-party plugin `id` with `params` (and optional opaque `state`) over `audio`, in place.
+fn apply(id: &str, params: &[(String, f32)], state: Option<&[u8]>, audio: &mut [Vec<f32>], srf: f32) -> Result<()> {
+    let ch = audio.len().max(1);
+    let mut pl: Box<dyn soundcraft_dsp::Plugin> = if soundcraft_mix::is_third_party(id) {
+        soundcraft_mix::create_instance_for(id, state, srf, 1024, ch, true)
+            .map(|n| n.plugin)
+            .ok_or_else(|| bad("audiosuite.process", format!("cannot create hosted plugin `{id}`")))?
+    } else {
+        let mut p = soundcraft_dsp::create(id).ok_or_else(|| bad("audiosuite.process", format!("cannot create `{id}`")))?;
+        p.set_offline(true);
+        p.prepare(srf, 1024, ch);
+        p
+    };
     for (k, v) in params {
         pl.set_param(k, *v);
     }
@@ -233,14 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn hosted_plugin_ids_are_refused_with_the_reason() {
+    fn unknown_hosted_plugin_ids_are_refused_with_the_reason() {
         let (mut e, id) = gained_clip();
         for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
-            assert!(err.contains("built-in"), "{plugin}: {err}");
+            assert!(err.contains("unknown process"), "{plugin}: {err}");
         }
         let spec = specs().into_iter().find(|s| s.id == "audiosuite.process").unwrap();
-        assert!(spec.params.contains("<built-in plugin id"), "the help says which ids it takes: {}", spec.params);
+        assert!(spec.params.contains("clap:"), "the help says which ids it takes: {}", spec.params);
     }
 
     #[test]

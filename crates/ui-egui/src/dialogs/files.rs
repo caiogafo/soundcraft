@@ -61,7 +61,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         std::path::Path::new(&lower).extension().and_then(std::ffi::OsStr::to_str),
         Some("mov" | "mp4" | "m4v" | "mkv" | "avi" | "webm" | "mxf" | "mpg" | "mpeg")
     );
-    let r = if lower.ends_with(".scraft") || lower.ends_with(".ptx") {
+    let r = if lower.ends_with(".scraft") || lower.ends_with(".ptx") || lower.ends_with(".ptf") {
         run_or_ask(app, "session.open", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))

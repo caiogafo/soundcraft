@@ -44,6 +44,8 @@
 pub mod scan;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,7 +80,7 @@ pub fn parse_id(id: &str) -> Option<[u8; 16]> {
 }
 
 /// One plugin found by a scan.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Vst3Descriptor {
     /// SoundCraft id: `vst3:<class_id>`.
     pub id: String,
@@ -134,6 +136,21 @@ mod api {
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
+    pub fn remove_search_dir(dir: &Path) {
+        registry::remove_search_dir(dir);
+    }
+    pub fn extra_search_dirs() -> Vec<PathBuf> {
+        registry::extra_search_dirs()
+    }
+    pub fn configure_scanner(probe_exe: Option<PathBuf>, cache_dir: Option<PathBuf>) {
+        registry::configure_scanner(probe_exe, cache_dir);
+    }
+    pub fn quarantined() -> Vec<(PathBuf, String)> {
+        registry::quarantined()
+    }
+    pub fn clear_quarantine() {
+        registry::clear_quarantine();
+    }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         registry::scan_paths(dirs)
     }
@@ -171,6 +188,15 @@ mod api {
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn remove_search_dir(_dir: &Path) {}
+    pub fn extra_search_dirs() -> Vec<PathBuf> {
+        Vec::new()
+    }
+    pub fn configure_scanner(_probe_exe: Option<PathBuf>, _cache_dir: Option<PathBuf>) {}
+    pub fn quarantined() -> Vec<(PathBuf, String)> {
+        Vec::new()
+    }
+    pub fn clear_quarantine() {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -202,6 +228,32 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
 /// plugins the folder holds.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Removes a previously added custom folder from the search path (triggers rescan on next scan).
+pub fn remove_search_dir(dir: &Path) {
+    api::remove_search_dir(dir);
+}
+
+/// Returns all custom search folders added via [`add_search_dir`].
+pub fn extra_search_dirs() -> Vec<PathBuf> {
+    api::extra_search_dirs()
+}
+
+/// Configures crash-safe out-of-process scanning (`--probe-plugin vst3 <path>`) and persistent
+/// scan cache / quarantine storage inside `cache_dir`.
+pub fn configure_scanner(probe_exe: Option<PathBuf>, cache_dir: Option<PathBuf>) {
+    api::configure_scanner(probe_exe, cache_dir);
+}
+
+/// Bundles quarantined after crashing or timing out during plugin scanning, with their reason.
+pub fn quarantined() -> Vec<(PathBuf, String)> {
+    api::quarantined()
+}
+
+/// Clears all quarantined bundles so the next scan probes them again.
+pub fn clear_quarantine() {
+    api::clear_quarantine();
 }
 
 /// Scans the given folders without touching the cache.

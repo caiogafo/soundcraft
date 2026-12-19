@@ -11,16 +11,18 @@ pub(super) const SPEED_RAMP_CHOICES: [(&str, &str, f32, &[(f32, &str)]); 3] = [
 pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(process) = app.ui.audiosuite.clone() else { return };
     let mut open = true;
-    let title = soundcraft_dsp::plugin_info(&process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
+    let title = crate::mix_window::plugin_info(&process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
     let default_w = crate::panels::plugins::plugin_default_width(&process);
+    let sr = app.engine.session().sample_rate.as_f64() as f32;
     egui::Window::new(format!("AudioSuite · {title}")).open(&mut open).default_width(default_w).show(ctx, |ui| {
         let key = egui::Id::unique(("as_params", process.clone()));
         let mut params: std::collections::BTreeMap<String, f32> = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_default();
-        if let Some(info) = soundcraft_dsp::plugin_info(&process) {
+        if let Some(info) = crate::mix_window::plugin_info(&process) {
             if info.id == "spectral_denoise" {
                 crate::panels::plugins::denoise_learn_bar(app, ui);
             }
-            let _ = crate::panels::plugins::render_plugin_controls(ui, 0xA551_u64, info, &mut params, 0.0, app.is_playing(), true);
+            let localize = !soundcraft_mix::is_third_party(info.id);
+            let _ = crate::panels::plugins::render_plugin_controls(ui, 0xA551_u64, info, &mut params, 0.0, app.is_playing(), localize, sr);
         } else {
             match process.as_str() {
                 "normalize" => {

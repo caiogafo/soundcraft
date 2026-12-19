@@ -16,6 +16,7 @@ impl SoundApp {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
         self.ui.audio = cfg;
+        self.capture_plugin_states();
         let at = self.position();
         if let Some(p) = &self.player {
             p.stop();
@@ -119,6 +120,7 @@ impl SoundApp {
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play();
         }
+        self.capture_plugin_states();
         if let Some(p) = &self.player {
             // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
             p.close_editors();

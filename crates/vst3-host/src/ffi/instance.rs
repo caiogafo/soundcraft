@@ -33,6 +33,22 @@ pub(crate) struct Layout {
     pub inputs: Vec<u32>,
     pub outputs: Vec<u32>,
     pub event_input: bool,
+    pub use_f64: bool,
+    /// Index of the first auxiliary input (sidechain) audio bus, if active.
+    pub sidechain_bus: Option<usize>,
+}
+
+fn speaker_arrangement_for(channels: usize) -> sv::SpeakerArrangement {
+    match channels {
+        1 => sv::SpeakerArr::kMono,
+        2 => sv::SpeakerArr::kStereo,
+        3 => sv::SpeakerArr::k30Cine,
+        4 => sv::SpeakerArr::k40Music,
+        5 => sv::SpeakerArr::k50,
+        6 => sv::SpeakerArr::k51,
+        8 => sv::SpeakerArr::k71Cine,
+        _ => sv::SpeakerArr::kStereo,
+    }
 }
 
 /// `"input"` or `"output"`, for error messages.
@@ -77,6 +93,8 @@ pub(crate) struct Instance {
     pub(super) max_frames: usize,
     /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
     pub(super) process_mode: i32,
+    /// `kSample32` or `kSample64`, negotiated during `configure`.
+    pub(super) sample_size: i32,
     pub(super) in_params: ComWrapper<ParamChanges>,
     pub(super) out_params: ComWrapper<ParamChanges>,
     pub(super) in_events: ComWrapper<EventList>,
@@ -200,17 +218,6 @@ impl Instance {
         v.is_finite().then_some(v)
     }
 
-    /// Plain → normalized, clamped to 0..1.
-    pub fn to_normalized(&self, id: u32, plain: f64) -> Option<f64> {
-        let c = self.controller.as_ref()?;
-        if !plain.is_finite() {
-            return None;
-        }
-        // SAFETY: valid controller.
-        let v = unsafe { c.plainParamToNormalized(id, plain) };
-        v.is_finite().then(|| v.clamp(0.0, 1.0))
-    }
-
     pub fn normalized_value(&self, id: u32) -> Option<f64> {
         let c = self.controller.as_ref()?;
         // SAFETY: valid controller.
@@ -218,16 +225,20 @@ impl Instance {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
-    /// The parameter each MIDI controller drives on channel 1 (`IMidiMapping`), indexed by VST3's
-    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. Main thread only.
-    pub fn midi_mapping(&self) -> Vec<Option<u32>> {
+    /// The parameter each MIDI controller drives on every MIDI channel 0..16 (`IMidiMapping`),
+    /// indexed by `[channel][controller]`. Main thread only.
+    pub fn midi_mapping(&self) -> Vec<Vec<Option<u32>>> {
         let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
-        (0..=PITCH_BEND)
-            .map(|n| {
-                let mut id: sv::ParamID = 0;
-                let n = i16::try_from(n).unwrap_or(0);
-                // SAFETY: valid mapping interface on the main thread; `id` is a local.
-                ok(unsafe { m.getMidiControllerAssignment(0, 0, n, &mut id) }).then_some(id)
+        (0..16i16)
+            .map(|ch| {
+                (0..=PITCH_BEND)
+                    .map(|n| {
+                        let mut id: sv::ParamID = 0;
+                        let n = i16::try_from(n).unwrap_or(0);
+                        // SAFETY: valid mapping interface on the main thread; `id` is a local.
+                        ok(unsafe { m.getMidiControllerAssignment(0, ch, n, &mut id) }).then_some(id)
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -304,12 +315,11 @@ impl Instance {
         Ok(channels)
     }
 
-    /// Stops processing, deactivates, negotiates the bus layout (main buses mono or stereo as
-    /// asked, falling back to stereo and then to the plugin's own choice), activates the main
-    /// buses, sets up 32-bit processing and activates the component. A layout beyond
-    /// `MAX_BUSES` buses or `MAX_BUS_CHANNELS` channels per bus is an error, and the component
-    /// stays inactive.
-    pub fn configure(&mut self, sample_rate: f64, max_frames: usize, mono: bool) -> Result<Layout, Vst3Error> {
+    /// Stops processing, deactivates, negotiates the bus layout (surround, mono, mono->stereo, or
+    /// stereo as asked, falling back to stereo and then to the plugin's own choice), activates the
+    /// main buses plus any auxiliary sidechain bus, negotiates 32-bit or 64-bit processing and
+    /// activates the component.
+    pub fn configure(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<Layout, Vst3Error> {
         self.shutdown();
         let audio = sv::MediaTypes_::kAudio;
         let event = sv::MediaTypes_::kEvent;
@@ -319,17 +329,29 @@ impl Instance {
         let current = |s: &Self, dir: sv::BusDirections, n: i32| -> Vec<sv::SpeakerArrangement> {
             (0..n).map(|i| s.arrangement(dir, i).unwrap_or(sv::SpeakerArr::kStereo)).collect()
         };
-        let want = if mono { sv::SpeakerArr::kMono } else { sv::SpeakerArr::kStereo };
+        let want = speaker_arrangement_for(channels);
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
+        // Try exact channel arrangement, then mono->stereo (if mono), then stereo.
+        let candidates: Vec<(sv::SpeakerArrangement, sv::SpeakerArrangement)> = if channels == 1 {
+            vec![
+                (sv::SpeakerArr::kMono, sv::SpeakerArr::kMono),
+                (sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo),
+                (sv::SpeakerArr::kStereo, sv::SpeakerArr::kStereo),
+            ]
+        } else if want != sv::SpeakerArr::kStereo {
+            vec![(want, want), (sv::SpeakerArr::kStereo, sv::SpeakerArr::kStereo)]
+        } else {
+            vec![(sv::SpeakerArr::kStereo, sv::SpeakerArr::kStereo)]
+        };
         let mut tried_ok = false;
-        for main in [want, sv::SpeakerArr::kStereo] {
+        for (main_in, main_out) in candidates {
             let mut ins = current(self, din, nin);
             let mut outs = current(self, dout, nout);
             if let Some(a) = ins.first_mut() {
-                *a = main;
+                *a = main_in;
             }
             if let Some(a) = outs.first_mut() {
-                *a = main;
+                *a = main_out;
             }
             // SAFETY: valid processor; the arrays hold exactly `nin`/`nout` arrangements and
             // outlive the call.
@@ -337,38 +359,50 @@ impl Instance {
                 tried_ok = true;
                 break;
             }
-            if main == sv::SpeakerArr::kStereo {
-                break;
-            }
         }
         if !tried_ok {
-            log::debug!("vst3: plugin refused mono/stereo bus arrangements; using its own");
+            log::debug!("vst3: plugin refused requested bus arrangements; using its own");
         }
-        let layout = Layout {
-            inputs: (0..nin).map(|i| self.bus_channels(din, i)).collect::<Result<_, _>>()?,
-            outputs: (0..nout).map(|i| self.bus_channels(dout, i)).collect::<Result<_, _>>()?,
-            event_input: self.bus_count(event, din) > 0,
-        };
-        // Main buses on, aux buses off (VST3 still gets buffers for every bus).
-        for (dir, n) in [(din, nin), (dout, nout)] {
-            for i in 0..n {
-                // SAFETY: valid component; index below the bus count.
-                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(i == 0)) };
-            }
+        let inputs_ch: Vec<u32> = (0..nin).map(|i| self.bus_channels(din, i)).collect::<Result<_, _>>()?;
+        let outputs_ch: Vec<u32> = (0..nout).map(|i| self.bus_channels(dout, i)).collect::<Result<_, _>>()?;
+        // Activate main buses and the first auxiliary input (sidechain) bus if present.
+        let mut sidechain_bus = None;
+        for i in 0..nin {
+            let enable = if i == 0 {
+                true
+            } else if i == 1 && inputs_ch.get(1).copied().unwrap_or(0) > 0 {
+                sidechain_bus = Some(1);
+                true
+            } else {
+                false
+            };
+            // SAFETY: valid component; index below the bus count.
+            unsafe { self.component.activateBus(audio as sv::MediaType, din as sv::BusDirection, i, u8::from(enable)) };
         }
-        if layout.event_input {
+        for i in 0..nout {
+            // SAFETY: valid component; index below the bus count.
+            unsafe { self.component.activateBus(audio as sv::MediaType, dout as sv::BusDirection, i, u8::from(i == 0)) };
+        }
+        let event_input = self.bus_count(event, din) > 0;
+        if event_input {
             // SAFETY: valid component; event input bus 0 exists.
             unsafe { self.component.activateBus(event as sv::MediaType, din as sv::BusDirection, 0, 1) };
         }
-        self.event_in = layout.event_input;
+        self.event_in = event_input;
         let sample32 = sv::SymbolicSampleSizes_::kSample32 as i32;
-        // SAFETY: valid processor.
-        if !ok(unsafe { p.canProcessSampleSize(sample32) }) {
-            return Err(Vst3Error::Process("plugin cannot process 32-bit float".into()));
-        }
+        let sample64 = sv::SymbolicSampleSizes_::kSample64 as i32;
+        // Prefer 32-bit float; transparently fall back to 64-bit float for double-precision-only plugins.
+        let (sym_size, use_f64) = if ok(unsafe { p.canProcessSampleSize(sample32) }) {
+            (sample32, false)
+        } else if ok(unsafe { p.canProcessSampleSize(sample64) }) {
+            (sample64, true)
+        } else {
+            return Err(Vst3Error::Process("plugin supports neither 32-bit nor 64-bit float".into()));
+        };
+        self.sample_size = sym_size;
         let max = i32::try_from(max_frames).unwrap_or(i32::MAX);
         let mut setup =
-            sv::ProcessSetup { processMode: self.process_mode, symbolicSampleSize: sample32, maxSamplesPerBlock: max, sampleRate: sample_rate };
+            sv::ProcessSetup { processMode: self.process_mode, symbolicSampleSize: sym_size, maxSamplesPerBlock: max, sampleRate: sample_rate };
         // SAFETY: valid processor, inactive; `setup` is a valid struct for the call.
         if !ok(unsafe { p.setupProcessing(&mut setup) }) {
             return Err(Vst3Error::Process("setupProcessing failed".into()));
@@ -383,12 +417,11 @@ impl Instance {
         self.context.tempo = 120.0;
         self.context.timeSigNumerator = 4;
         self.context.timeSigDenominator = 4;
-        // The flag constants are the C default enum type: i32 on Windows, u32 elsewhere.
         #[allow(clippy::unnecessary_cast)]
         let flags = (sv::ProcessContext_::StatesAndFlags_::kTempoValid | sv::ProcessContext_::StatesAndFlags_::kTimeSigValid) as u32;
         self.context.state = flags;
         self.host.latency_changed.store(false, Ordering::Relaxed);
-        Ok(layout)
+        Ok(Layout { inputs: inputs_ch, outputs: outputs_ch, event_input, use_f64, sidechain_bus })
     }
 
     /// `setProcessing(false)` + `setActive(false)` when needed.
@@ -446,6 +479,7 @@ impl Instance {
             }
         });
         self.out_events.with(Vec::clear);
+        inputs.sync_f32_to_f64(frames);
         inputs.refresh();
         outputs.refresh();
         self.context.continousTimeSamples = project_time;
@@ -455,7 +489,7 @@ impl Instance {
         }
         let mut data = sv::ProcessData {
             processMode: self.process_mode,
-            symbolicSampleSize: sv::SymbolicSampleSizes_::kSample32 as i32,
+            symbolicSampleSize: self.sample_size,
             numSamples: i32::try_from(frames).unwrap_or(0),
             numInputs: i32::try_from(inputs.bufs.len()).unwrap_or(0),
             numOutputs: i32::try_from(outputs.bufs.len()).unwrap_or(0),
@@ -468,11 +502,17 @@ impl Instance {
             processContext: &mut self.context,
         };
         // SAFETY: valid, active processor. Every channel pointer refers to `frames` (or more) valid
-        // f32s owned by `inputs`/`outputs`, borrowed for the whole call; the bus tables, the
+        // samples owned by `inputs`/`outputs`, borrowed for the whole call; the bus tables, the
         // parameter/event objects and the context are owned by `self` and untouched until the
         // call returns.
         let r = unsafe { p.process(&mut data) };
-        if ok(r) { Ok(()) } else { Err(Vst3Error::Process(format!("process returned {r}"))) }
+        if ok(r) {
+            outputs.sync_f64_to_f32(frames);
+            self.out_params.drain_last_values(|id, v| self.host.try_push_edit(id, v));
+            Ok(())
+        } else {
+            Err(Vst3Error::Process(format!("process returned {r}")))
+        }
     }
 }
 

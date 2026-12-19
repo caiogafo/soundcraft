@@ -354,6 +354,15 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
+        "format_output" => {
+            let o = s.outputs.iter_mut().find(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            o.format = format;
+        }
+        "move_output" => {
+            let first = i64_or(p, "first_channel", 0).clamp(0, 1023) as u16;
+            let o = s.outputs.iter_mut().find(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            o.first_channel = first;
+        }
         "delete_output" => {
             let before = s.outputs.len();
             s.outputs.retain(|o| !o.name.eq_ignore_ascii_case(&name));
@@ -621,6 +630,10 @@ mod tests {
         }));
         e.execute("setup.io", &json!({"action": "create_output", "name": "Out 3-4", "first_channel": 2})).unwrap();
         assert_eq!(e.session().outputs.len(), 2);
+        e.execute("setup.io", &json!({"action": "format_output", "name": "Out 3-4", "format": "5.1"})).unwrap();
+        assert_eq!(e.session().outputs[1].format, ChannelFormat::Surround51);
+        e.execute("setup.io", &json!({"action": "move_output", "name": "Out 3-4", "first_channel": 4})).unwrap();
+        assert_eq!(e.session().outputs[1].first_channel, 4);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
     }

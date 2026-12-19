@@ -165,8 +165,8 @@ pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, 
     });
 }
 
-pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
-    let base = t.mixer.pan.get(idx).copied().unwrap_or(if idx == 0 { 0.0 } else { 1.0 });
+fn pan_with_default(t: &Track, idx: usize, pos: Samples, default: f32) -> f32 {
+    let base = t.mixer.pan.get(idx).copied().unwrap_or(default);
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::Pan(u8::try_from(idx).unwrap_or(0)))
         && !l.points.is_empty()
@@ -174,6 +174,22 @@ pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
         return l.value_at(pos, base);
     }
     base
+}
+
+/// Stereo pan pair `[pan_l, pan_r]` for a strip carrying `src_channels` channels.
+/// A 2-channel strip driven by a single pan control (such as a mono Instrument track
+/// rendered in stereo, or a stereo track saved with a 1-knob pan) maps `0.0` symmetrically
+/// to `[-1.0, 1.0]` rather than centering channel 0 while hard-panning channel 1 right.
+pub(crate) fn stereo_pans(t: &Track, src_channels: usize, pos: Samples) -> [f32; 2] {
+    if src_channels <= 1 {
+        return [pan_with_default(t, 0, pos, 0.0), 0.0];
+    }
+    let has_pan1_lane = t.mixer.automation_mode.reads() && t.lane(&AutoParam::Pan(1)).is_some_and(|l| !l.points.is_empty());
+    if t.mixer.pan.len() == 1 && !has_pan1_lane {
+        let p = pan_with_default(t, 0, pos, 0.0).clamp(-1.0, 1.0);
+        return [-1.0 + 2.0 * p.max(0.0), 1.0 + 2.0 * p.min(0.0)];
+    }
+    [pan_with_default(t, 0, pos, -1.0), pan_with_default(t, 1, pos, 1.0)]
 }
 
 /// Pan automation is read on a grid of [`PAN_STEP`] timeline samples rather than once per block,

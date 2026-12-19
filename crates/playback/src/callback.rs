@@ -356,7 +356,7 @@ fn write_frame(
                 _ => 0.0,
             };
         }
-    } else if output_map.is_empty() {
+    } else if output_map.is_empty() || (channels <= 2 && output_map.iter().take(nch.max(1)).flatten().any(|&dest| dest >= channels)) {
         for (c, o) in frame.iter_mut().enumerate() {
             *o = if c < nch.max(1) && sounding { out_sample(sample(c)) } else { 0.0 };
         }

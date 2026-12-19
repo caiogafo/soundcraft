@@ -358,7 +358,7 @@ fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> 
             .iter()
             .enumerate()
             .filter_map(|(i, x)| x.as_ref().map(|ins| (i, ins)))
-            .filter(|(i, ins)| pick(*i, soundcraft_dsp::plugin_info(&ins.plugin).map(|info| info.category)))
+            .filter(|(i, ins)| pick(*i, crate::cmd::clap::plugin_info(&ins.plugin).map(|info| info.category)))
             .map(|(i, _)| i)
             .collect()
     };
