@@ -49,12 +49,12 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::io::reload_track_sources(e, &tracks);
             Ok(r)
         }),
-        cmd!("track.hide_and_make_inactive", "Hide and Make Inactive", ["Track"], None, "{tracks?}", has_selection, |e, p| {
+        cmd!("track.hide_and_make_inactive", "Hide and Make Inactive", ["Track"], None, "{tracks?, hidden?: bool}", has_selection, |e, p| {
             let tracks = tracks_required(e, "track.hide_and_make_inactive", p)?;
-            let make_off = {
+            let make_off = p.get("hidden").and_then(Value::as_bool).unwrap_or_else(|| {
                 let s = e.session();
-                tracks.iter().any(|id| s.track(*id).is_some_and(|t| !t.hidden || !t.inactive))
-            };
+                tracks.iter().any(|id| s.track(*id).is_some_and(|t| !t.hidden))
+            });
             {
                 let s = e.session_mut();
                 for id in &tracks {

@@ -6,14 +6,202 @@ use super::{
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
-/// The `IPlugFrame` handed to a plugin view: `resizeView` resizes our host window.
-pub(crate) struct PlugFrame {
-    /// The host window (an `NSWindow*` on macOS), not owned; null when there is none.
-    window: std::sync::atomic::AtomicPtr<c_void>,
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+mod linux_loop {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+    use vst3::ComPtr;
+    use vst3::Steinberg::Linux::{self as sl, IEventHandlerTrait, ITimerHandlerTrait};
+
+    const MAX_FDS: usize = 64;
+    const MAX_TIMERS: usize = 64;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+
+    struct FdEntry {
+        fd: sl::FileDescriptor,
+        handler: ComPtr<sl::IEventHandler>,
+    }
+
+    struct TimerEntry {
+        handler: ComPtr<sl::ITimerHandler>,
+        interval: Duration,
+        next_fire: Instant,
+    }
+
+    // SAFETY: only accessed under the mutex on the main thread while the editor is alive.
+    unsafe impl Send for FdEntry {}
+    unsafe impl Send for TimerEntry {}
+
+    #[derive(Default)]
+    pub(super) struct RunLoopState {
+        fds: Mutex<Vec<FdEntry>>,
+        timers: Mutex<Vec<TimerEntry>>,
+    }
+
+    impl RunLoopState {
+        pub(super) fn register_fd(&self, handler: *mut sl::IEventHandler, fd: sl::FileDescriptor) -> bool {
+            // SAFETY: plugin passes a borrowed `IEventHandler*`; retain our own COM ref while registered.
+            let Some(h) = (unsafe { vst3::ComRef::from_raw(handler) }).map(|r| r.to_com_ptr()) else {
+                return false;
+            };
+            let mut list = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
+            if list.len() >= MAX_FDS {
+                return false;
+            }
+            list.retain(|e| e.fd != fd || e.handler.as_ptr() != handler);
+            list.push(FdEntry { fd, handler: h });
+            true
+        }
+
+        pub(super) fn unregister_fd(&self, handler: *mut sl::IEventHandler) -> bool {
+            let mut list = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = list.len();
+            list.retain(|e| e.handler.as_ptr() != handler);
+            list.len() < before
+        }
+
+        pub(super) fn register_timer(&self, handler: *mut sl::ITimerHandler, ms: sl::TimerInterval) -> bool {
+            // SAFETY: plugin passes a borrowed `ITimerHandler*`; retain our own COM ref while registered.
+            let Some(h) = (unsafe { vst3::ComRef::from_raw(handler) }).map(|r| r.to_com_ptr()) else {
+                return false;
+            };
+            let mut list = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            if list.len() >= MAX_TIMERS {
+                return false;
+            }
+            let interval = Duration::from_millis(ms.max(1));
+            list.retain(|e| e.handler.as_ptr() != handler);
+            list.push(TimerEntry { handler: h, interval, next_fire: Instant::now() + interval });
+            true
+        }
+
+        pub(super) fn unregister_timer(&self, handler: *mut sl::ITimerHandler) -> bool {
+            let mut list = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = list.len();
+            list.retain(|e| e.handler.as_ptr() != handler);
+            list.len() < before
+        }
+
+        pub(super) fn pump(&self) {
+            // Poll FDs non-blocking (timeout = 0) and collect ready handlers before invoking,
+            // so callbacks may re-entrantly register/unregister without deadlocking.
+            let ready_fds: Vec<(sl::FileDescriptor, ComPtr<sl::IEventHandler>)> = {
+                let list = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
+                if list.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut pfds: Vec<PollFd> = list.iter().map(|e| PollFd { fd: e.fd, events: POLLIN, revents: 0 }).collect();
+                    // SAFETY: `pfds` is a valid contiguous slice of `pfds.len()` PollFd entries.
+                    let r = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), 0) };
+                    if r > 0 {
+                        list.iter()
+                            .zip(pfds.iter())
+                            .filter(|(_, p)| p.revents & (POLLIN | POLLERR | POLLHUP) != 0)
+                            .map(|(e, _)| (e.fd, e.handler.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            for (fd, h) in ready_fds {
+                // SAFETY: retained `IEventHandler` invoked on main thread.
+                unsafe { h.onFDIsSet(fd) };
+            }
+
+            let now = Instant::now();
+            let ready_timers: Vec<ComPtr<sl::ITimerHandler>> = {
+                let mut list = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut due = Vec::new();
+                for t in list.iter_mut() {
+                    if now >= t.next_fire {
+                        t.next_fire = now + t.interval;
+                        due.push(t.handler.clone());
+                    }
+                }
+                due
+            };
+            for h in ready_timers {
+                // SAFETY: retained `ITimerHandler` invoked on main thread.
+                unsafe { h.onTimer() };
+            }
+        }
+
+        pub(super) fn clear(&self) {
+            self.fds.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.timers.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+    }
 }
 
+/// The `IPlugFrame` handed to a plugin view: `resizeView` resizes our host window, and on Linux
+/// also implements `Steinberg::Linux::IRunLoop` for plugin FD & timer event pumping.
+pub(crate) struct PlugFrame {
+    /// The host window, not owned; null when there is none.
+    window: std::sync::atomic::AtomicPtr<c_void>,
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    run_loop: linux_loop::RunLoopState,
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+impl Class for PlugFrame {
+    type Interfaces = (sb::IPlugFrame, sb::Linux::IRunLoop);
+}
+
+#[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android")))))]
 impl Class for PlugFrame {
     type Interfaces = (sb::IPlugFrame,);
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+impl sb::Linux::IRunLoopTrait for PlugFrame {
+    unsafe fn registerEventHandler(&self, handler: *mut sb::Linux::IEventHandler, fd: sb::Linux::FileDescriptor) -> sb::tresult {
+        if self.run_loop.register_fd(handler, fd) { sb::kResultOk } else { sb::kResultFalse }
+    }
+    unsafe fn unregisterEventHandler(&self, handler: *mut sb::Linux::IEventHandler) -> sb::tresult {
+        if self.run_loop.unregister_fd(handler) { sb::kResultOk } else { sb::kResultFalse }
+    }
+    unsafe fn registerTimer(&self, handler: *mut sb::Linux::ITimerHandler, milliseconds: sb::Linux::TimerInterval) -> sb::tresult {
+        if self.run_loop.register_timer(handler, milliseconds) { sb::kResultOk } else { sb::kResultFalse }
+    }
+    unsafe fn unregisterTimer(&self, handler: *mut sb::Linux::ITimerHandler) -> sb::tresult {
+        if self.run_loop.unregister_timer(handler) { sb::kResultOk } else { sb::kResultFalse }
+    }
+}
+
+impl PlugFrame {
+    fn new(window: *mut c_void) -> Self {
+        PlugFrame {
+            window: std::sync::atomic::AtomicPtr::new(window),
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+            run_loop: linux_loop::RunLoopState::default(),
+        }
+    }
+
+    fn pump(&self) {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        self.run_loop.pump();
+    }
+
+    fn clear(&self) {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        self.run_loop.clear();
+    }
 }
 
 impl IPlugFrameTrait for PlugFrame {
@@ -121,7 +309,7 @@ impl EditorLink {
         unsafe { view.getSize(&mut r) };
         let (w, h) = rect_size(&r);
         let win = window::HostWindow::new(title, w, h)?;
-        let frame = ComWrapper::new(PlugFrame { window: std::sync::atomic::AtomicPtr::new(win.raw()) });
+        let frame = ComWrapper::new(PlugFrame::new(win.raw()));
         if let Some(f) = frame.as_com_ref::<sb::IPlugFrame>() {
             // SAFETY: valid view; the frame outlives the view's attachment (kept in `g.frame`
             // and detached in `teardown`).
@@ -150,7 +338,9 @@ impl EditorLink {
                 view.setFrame(std::ptr::null_mut());
             }
         }
-        g.frame = None;
+        if let Some(f) = g.frame.take() {
+            f.clear();
+        }
         if let Some(w) = g.window.take() {
             w.close();
         }
@@ -207,14 +397,26 @@ impl EditorLink {
         }
     }
 
-    /// Main-thread housekeeping: tears the view down when the user closed its window.
+    /// Main-thread housekeeping: pumps native window & Linux run-loop events and tears the view
+    /// down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {
             return;
         }
-        let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
-            EditorLink::teardown(&mut g);
+        let frame_to_pump = {
+            let mut g = self.lock();
+            if let Some(w) = g.window.as_mut() {
+                w.pump();
+            }
+            if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+                EditorLink::teardown(&mut g);
+                None
+            } else {
+                g.frame.clone()
+            }
+        };
+        if let Some(f) = frame_to_pump {
+            f.pump();
         }
     }
 

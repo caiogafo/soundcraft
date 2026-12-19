@@ -2,12 +2,13 @@ use super::gui::{GuiInner, GuiLink};
 use super::host::{HostState, host_get_extension, host_request_callback, host_request_process, host_request_restart};
 use super::instance::Instance;
 use super::{
-    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_PLUGIN_FACTORY_ID,
-    CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY, Mutex, OnceLock, Path, PathBuf, PoisonError, c_void,
-    clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui, clap_plugin_latency, clap_plugin_note_ports,
-    clap_plugin_params, clap_plugin_state, clap_version_is_compatible, read_cstr, scan,
+    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_RENDER,
+    CLAP_EXT_STATE, CLAP_EXT_TAIL, CLAP_EXT_TIMER_SUPPORT, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap,
+    MAX_FEATURES, MAX_PLUGINS_PER_FACTORY, Mutex, OnceLock, Path, PathBuf, PoisonError, c_void, clap_host, clap_plugin_audio_ports,
+    clap_plugin_entry, clap_plugin_factory, clap_plugin_gui, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params,
+    clap_plugin_posix_fd_support, clap_plugin_render, clap_plugin_state, clap_plugin_tail, clap_plugin_timer_support, clap_version_is_compatible,
+    read_cstr, scan,
 };
-use super::{CLAP_EXT_RENDER, clap_plugin_render};
 
 // ---- loaded binaries -----------------------------------------------------------------------
 
@@ -41,6 +42,12 @@ unsafe impl Sync for Bundle {}
 fn loaded() -> &'static Mutex<HashMap<PathBuf, Arc<Bundle>>> {
     static L: OnceLock<Mutex<HashMap<PathBuf, Arc<Bundle>>>> = OnceLock::new();
     L.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Releases every cached CLAP bundle that no live instance still holds, letting `Bundle::drop`
+/// call `clap_entry.deinit()` cleanly before process exit.
+pub(crate) fn shutdown_all() {
+    loaded().lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// A libloading error with the system's reason. libloading's own text is only "dlopen failed"
@@ -187,6 +194,7 @@ impl Bundle {
             params: std::ptr::null(),
             ports: std::ptr::null(),
             latency: std::ptr::null(),
+            tail: std::ptr::null(),
             notes: std::ptr::null(),
             state_ext: std::ptr::null(),
             render: std::ptr::null(),
@@ -215,12 +223,26 @@ impl Bundle {
         inst.params = inst.extension::<clap_plugin_params>(CLAP_EXT_PARAMS);
         inst.ports = inst.extension::<clap_plugin_audio_ports>(CLAP_EXT_AUDIO_PORTS);
         inst.latency = inst.extension::<clap_plugin_latency>(CLAP_EXT_LATENCY);
+        inst.tail = inst.extension::<clap_plugin_tail>(CLAP_EXT_TAIL);
         inst.notes = inst.extension::<clap_plugin_note_ports>(CLAP_EXT_NOTE_PORTS);
         inst.state_ext = inst.extension::<clap_plugin_state>(CLAP_EXT_STATE);
         inst.render = inst.extension::<clap_plugin_render>(CLAP_EXT_RENDER);
         let gui = inst.extension::<clap_plugin_gui>(CLAP_EXT_GUI);
+        let timer = inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT);
+        let posix_fd = inst.extension::<clap_plugin_posix_fd_support>(CLAP_EXT_POSIX_FD_SUPPORT);
         inst.gui = Arc::new(GuiLink {
-            inner: Mutex::new(GuiInner { plugin, gui, state: inst.state_ext, alive: true, created: false, visible: false, window: None }),
+            inner: Mutex::new(GuiInner {
+                plugin,
+                gui,
+                state: inst.state_ext,
+                params: inst.params,
+                timer,
+                posix_fd,
+                alive: true,
+                created: false,
+                visible: false,
+                window: None,
+            }),
             host: Arc::clone(&inst.state),
         });
         Ok(inst)

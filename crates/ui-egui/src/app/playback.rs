@@ -500,6 +500,10 @@ impl SoundApp {
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
                 feed_meter(d, m.peak, m.gain_reduction_db, dt);
+                let fall = 10f32.powf(-26.0 * dt / 20.0);
+                for (dst, &src) in d.slot_gr.iter_mut().zip(&m.slot_gr) {
+                    *dst = if src > *dst { src } else { *dst * fall };
+                }
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {

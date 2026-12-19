@@ -19,16 +19,29 @@ use clap_sys::events::{
     CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi, clap_event_note, clap_event_param_value,
     clap_event_transport, clap_input_events, clap_output_events,
 };
-use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
+use clap_sys::ext::audio_ports::{
+    CLAP_AUDIO_PORT_IS_MAIN, CLAP_AUDIO_PORT_PREFERS_64BITS, CLAP_AUDIO_PORT_SUPPORTS_64BITS, CLAP_EXT_AUDIO_PORTS, clap_audio_port_info,
+    clap_host_audio_ports, clap_plugin_audio_ports,
+};
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency};
 use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR, CLAP_LOG_FATAL, CLAP_LOG_WARNING, clap_host_log, clap_log_severity};
-use clap_sys::ext::note_ports::{CLAP_EXT_NOTE_PORTS, clap_note_port_info, clap_plugin_note_ports};
+use clap_sys::ext::note_ports::{
+    CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI, clap_host_note_ports, clap_note_dialect, clap_note_port_info,
+    clap_plugin_note_ports,
+};
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, clap_host_params, clap_param_clear_flags, clap_param_info, clap_param_rescan_flags, clap_plugin_params,
 };
+use clap_sys::ext::posix_fd_support::{
+    CLAP_EXT_POSIX_FD_SUPPORT, CLAP_POSIX_FD_ERROR, CLAP_POSIX_FD_READ, CLAP_POSIX_FD_WRITE, clap_host_posix_fd_support,
+    clap_plugin_posix_fd_support, clap_posix_fd_flags,
+};
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
+use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_host_tail, clap_plugin_tail};
+use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
+use clap_sys::ext::timer_support::{CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support, clap_plugin_timer_support};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
 use clap_sys::host::clap_host;
@@ -38,11 +51,13 @@ use clap_sys::process::{CLAP_PROCESS_ERROR, clap_process};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
 use soundcraft_dsp::Transport;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 mod bundle;
 mod events;
@@ -50,19 +65,43 @@ mod gui;
 mod host;
 mod instance;
 
-pub(crate) use bundle::Bundle;
+pub(crate) use bundle::{Bundle, shutdown_all};
 pub(crate) use events::Event;
 #[cfg(test)]
 use events::transport_event;
 pub(crate) use gui::GuiLink;
 pub(crate) use instance::{Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam};
 
+thread_local! {
+    static IN_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn is_audio_thread() -> bool {
+    IN_AUDIO_THREAD.with(Cell::get)
+}
+
+pub(super) fn with_audio_thread<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_AUDIO_THREAD.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IN_AUDIO_THREAD.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
 /// Most plugins one factory may report (hostile-input cap).
 const MAX_PLUGINS_PER_FACTORY: u32 = 1024;
 /// Most parameters read from one plugin.
 pub(crate) const MAX_PARAMS: u32 = 4096;
 /// Most audio ports per direction we provide buffers for.
-pub(crate) const MAX_PORTS: u32 = 16;
+pub(crate) const MAX_PORTS: u32 = 64;
 /// Most channels per audio port.
 pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.
@@ -110,8 +149,13 @@ mod hostwin;
 #[path = "ffi/hostwin/windows.rs"]
 mod hostwin;
 
+/// Linux/Unix X11 host window for embedded editors (loads `libX11.so.6` at runtime).
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+#[path = "ffi/hostwin/linux.rs"]
+mod hostwin;
+
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, all(unix, not(target_os = "android")))))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
 

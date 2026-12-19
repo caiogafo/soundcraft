@@ -1,6 +1,7 @@
 //! Finding CLAP plugins on disk (safe, pure `std::fs`) and mapping CLAP features to categories.
 
 use soundcraft_dsp::Category;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Directory recursion limit while scanning (CLAP folders may be nested, never deeply).
@@ -13,11 +14,8 @@ const MAX_ENTRIES: usize = 100_000;
 /// The standard CLAP search locations for this OS (existing or not), followed by every entry
 /// of the `CLAP_PATH` environment variable.
 pub fn default_search_paths() -> Vec<PathBuf> {
-    let mut v = os_search_paths(
-        std::env::var_os("HOME").map(PathBuf::from),
-        std::env::var_os("COMMONPROGRAMFILES").map(PathBuf::from),
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-    );
+    let common = std::env::var_os("COMMONPROGRAMW6432").or_else(|| std::env::var_os("COMMONPROGRAMFILES")).map(PathBuf::from);
+    let mut v = os_search_paths(std::env::var_os("HOME").map(PathBuf::from), common, std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
     if let Some(cp) = std::env::var_os("CLAP_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
@@ -59,11 +57,12 @@ pub fn is_clap_path(p: &Path) -> bool {
 pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut budget = MAX_ENTRIES;
+    let mut visited = HashSet::new();
     for d in dirs {
         if is_clap_path(d) && d.exists() {
             out.push(d.clone());
         } else {
-            walk(d, 0, &mut out, &mut budget);
+            walk(d, 0, &mut out, &mut budget, &mut visited);
         }
     }
     out.sort();
@@ -72,8 +71,13 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, visited: &mut HashSet<PathBuf>) {
     if depth > MAX_DEPTH || out.len() >= MAX_BUNDLES {
+        return;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir)
+        && !visited.insert(canon)
+    {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -88,13 +92,21 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
         if is_clap_path(&p) {
             out.push(p);
         } else if md.is_dir() {
-            walk(&p, depth + 1, out, budget);
+            walk(&p, depth + 1, out, budget, visited);
         }
     }
 }
 
+fn plist_executable(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path.join("Contents/Info.plist")).ok()?;
+    let after_key = text.split_once("<key>CFBundleExecutable</key>")?.1;
+    let after_str = after_key.split_once("<string>")?.1;
+    let name = after_str.split_once("</string>")?.0.trim();
+    (!name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")).then(|| name.to_string())
+}
+
 /// The loadable binary of a plugin: the file itself, or for a macOS bundle directory
-/// `Contents/MacOS/<name>` (the executable named like the bundle, else the only/first file there).
+/// `Contents/MacOS/<CFBundleExecutable>` (or `<stem>`, else the only/first file there).
 pub fn bundle_executable(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path.to_path_buf());
@@ -103,6 +115,12 @@ pub fn bundle_executable(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let macos = path.join("Contents").join("MacOS");
+    if let Some(exe) = plist_executable(path) {
+        let p = macos.join(exe);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     if let Some(stem) = path.file_stem() {
         let p = macos.join(stem);
         if p.is_file() {

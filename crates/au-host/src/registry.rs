@@ -2,7 +2,7 @@
 
 use crate::ffi::{self, Instance, PARAM_FLAG_DISPLAY_LOG, PARAM_FLAG_METER_READ_ONLY, PARAM_FLAG_WRITABLE, RawParam};
 use crate::plugin::AuPlugin;
-use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
+use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_GENERATOR, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -53,7 +53,7 @@ fn list() -> Vec<AuDescriptor> {
             let name = if name.is_empty() { "Audio Unit".to_string() } else { name };
             out.push(AuDescriptor {
                 category: crate::category_for(c.ty, c.subtype, &name),
-                is_instrument: c.ty == TYPE_INSTRUMENT,
+                is_instrument: c.ty == TYPE_INSTRUMENT || c.ty == TYPE_GENERATOR,
                 component_type: crate::fourcc_string(c.ty),
                 subtype: crate::fourcc_string(c.subtype),
                 manufacturer: crate::fourcc_string(c.manufacturer),

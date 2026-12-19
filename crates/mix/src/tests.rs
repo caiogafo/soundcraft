@@ -1510,3 +1510,19 @@ fn consolidate_many_tiny_effect_clips_stays_fast() {
     assert!((out[0][1000] - 0.5 * db_to_gain(-6.0)).abs() < 1e-6);
     assert_eq!(out[0][1001], 0.0);
 }
+
+#[test]
+fn stereo_strip_with_single_centered_pan_renders_balanced_left_and_right() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.pool.insert(SourceId(901), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 512], vec![0.5; 512]] })));
+    let cid = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "dual_mono", SourceId(901), 0, 0, 512));
+    // Simulate a stereo track carrying a single centered pan knob `[0.0]` (or a mono Instrument strip).
+    tr.mixer.pan = vec![0.0];
+    let out = render_range(&s, Range::new(0, 512), 512);
+    assert!((out[0][100] - 0.5).abs() < 1e-6, "left channel expected 0.5, got {}", out[0][100]);
+    assert!((out[1][100] - 0.5).abs() < 1e-6, "right channel expected 0.5, got {}", out[1][100]);
+}

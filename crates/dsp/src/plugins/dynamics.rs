@@ -4,8 +4,8 @@
 //! not wander. Gain computers work in the log domain with smoothed gain reduction.
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
-use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
+use crate::util::{DelayLine, Smoother, flush, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
@@ -31,7 +31,7 @@ fn ballistic(state: f32, target: f32, att: f32, rel: f32) -> f32 {
 
 // ---------------------------------------------------------------------------------------------
 
-static COMP_PARAMS: [ParamInfo; 11] = [
+static COMP_PARAMS: [ParamInfo; 14] = [
     lin("threshold", "Threshold", -60.0, 0.0, -20.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 4.0, Unit::Ratio),
     log("attack", "Attack", 0.01, 300.0, 10.0, Unit::Ms),
@@ -43,6 +43,9 @@ static COMP_PARAMS: [ParamInfo; 11] = [
     toggle("limiter", "Limit", false),
     lin("lookahead", "Lookahead", 0.0, 10.0, 0.0, Unit::Ms),
     lin("mix", "Mix", 0.0, 100.0, 100.0, Unit::Percent),
+    lin("rms", "RMS Blend", 0.0, 100.0, 0.0, Unit::Percent),
+    toggle("auto_makeup", "Auto Makeup", false),
+    toggle("sc_listen", "SC Listen", false),
 ];
 
 pub static COMP_INFO: PluginInfo = PluginInfo {
@@ -55,15 +58,19 @@ pub static COMP_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Feed-forward compressor / limiter with optional lookahead and sidechain high-pass.
+/// Feed-forward compressor / limiter with optional lookahead, Peak/RMS blend, auto-makeup,
+/// sidechain high-pass, and external sidechain input.
 pub struct Compressor {
     p: Params,
     sr: f32,
     sc: Vec<Biquad>,
     delay: Vec<DelayLine>,
     gr: f32,
+    rms_sq: f32,
+    rms_coef: f32,
     att: f32,
     rel: f32,
+    thr: Smoother,
     makeup: Smoother,
     mix: Smoother,
     lookahead: usize,
@@ -84,8 +91,11 @@ impl Compressor {
             sc: Vec::new(),
             delay: Vec::new(),
             gr: 0.0,
+            rms_sq: 0.0,
+            rms_coef: 0.0,
             att: 0.0,
             rel: 0.0,
+            thr: Smoother::new(-20.0),
             makeup: Smoother::new(1.0),
             mix: Smoother::new(1.0),
             lookahead: 0,
@@ -103,7 +113,15 @@ impl Compressor {
         let sr = self.sr;
         self.att = time_coef(self.p.v(2), sr);
         self.rel = time_coef(self.p.v(3), sr);
-        self.makeup.set(db_to_gain(self.p.v(5)));
+        self.rms_coef = time_coef(15.0, sr);
+        self.thr.set(self.p.v(0));
+        let auto_db = if self.p.on(12) {
+            let ratio = if self.limiting() { 1000.0 } else { self.p.v(1).max(1.0) };
+            (-self.p.v(0) * (1.0 - 1.0 / ratio) * 0.5).clamp(0.0, 24.0)
+        } else {
+            0.0
+        };
+        self.makeup.set(db_to_gain(self.p.v(5) + auto_db));
         self.mix.set(self.p.v(10) / 100.0);
         let f = self.p.v(7);
         for b in &mut self.sc {
@@ -115,14 +133,70 @@ impl Compressor {
 
     /// Processes one frame of gain computation from a sidechain level (linear).
     #[inline]
-    fn gain_for(&mut self, level: f32) -> f32 {
+    fn gain_for(&mut self, level: f32, thr: f32) -> f32 {
         let ratio = if self.limiting() { 1000.0 } else { self.p.v(1) };
-        let target = compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4));
+        let target = compress_gr(gain_to_db(level), thr, ratio, self.p.v(4));
         self.gr = ballistic(self.gr, target, self.att, self.rel);
         if !self.gr.is_finite() {
             self.gr = 0.0;
         }
         self.gr
+    }
+
+    fn run_block(&mut self, io: &mut [Vec<f32>], sidechain: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.sc.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let hpf = self.p.on(6);
+        let sc_listen = self.p.on(13);
+        let rms_blend = (self.p.v(11) / 100.0).clamp(0.0, 1.0);
+        let la = self.lookahead;
+        let mut max_gr = 0.0f32;
+        for n in 0..frames {
+            let mut peak = 0.0f32;
+            let mut sq_sum = 0.0f32;
+            let mut sc_count = 0usize;
+            for c in 0..ch {
+                let raw = sidechain
+                    .and_then(|sc| sc.get(c.min(sc.len().saturating_sub(1))))
+                    .and_then(|b| b.get(n))
+                    .copied()
+                    .or_else(|| io.get(c).and_then(|b| b.get(n)).copied())
+                    .unwrap_or(0.0);
+                let s = match self.sc.get_mut(c) {
+                    Some(f) if hpf => f.process_sample(raw),
+                    _ => raw,
+                };
+                if s.is_finite() {
+                    peak = peak.max(s.abs());
+                    sq_sum += s * s;
+                    sc_count += 1;
+                }
+                if sc_listen
+                    && let Some(buf) = io.get_mut(c)
+                    && let Some(dst) = buf.get_mut(n)
+                {
+                    *dst = if s.is_finite() { s } else { 0.0 };
+                }
+            }
+            let mean_sq = if sc_count > 0 { sq_sum / sc_count as f32 } else { 0.0 };
+            self.rms_sq = flush(self.rms_coef * self.rms_sq + (1.0 - self.rms_coef) * mean_sq);
+            let det = peak * (1.0 - rms_blend) + self.rms_sq.sqrt() * rms_blend;
+            let thr = self.thr.next();
+            let gr = self.gain_for(det, thr);
+            max_gr = max_gr.max(gr);
+            let g = db_to_gain(-gr) * self.makeup.next();
+            let m = self.mix.next();
+            if !sc_listen {
+                for c in 0..ch {
+                    let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
+                    let Some(x) = buf.get_mut(n) else { continue };
+                    d.push(*x);
+                    let dry = if la == 0 { *x } else { d.tap(la + 1) };
+                    *x = dry * (1.0 - m) + dry * g * m;
+                }
+            }
+        }
+        self.gr_meter = max_gr;
     }
 }
 
@@ -141,6 +215,7 @@ impl Plugin for Compressor {
                 d
             })
             .collect();
+        self.thr.set_time(15.0, self.sr);
         self.makeup.set_time(20.0, self.sr);
         self.mix.set_time(20.0, self.sr);
         self.update();
@@ -151,42 +226,19 @@ impl Plugin for Compressor {
         self.sc.iter_mut().for_each(Biquad::reset);
         self.delay.iter_mut().for_each(DelayLine::clear);
         self.gr = 0.0;
+        self.rms_sq = 0.0;
         self.gr_meter = 0.0;
+        self.thr.snap();
         self.makeup.snap();
         self.mix.snap();
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.sc.len().min(io.len());
-        let frames = frames_in(io, frames, ch);
-        let hpf = self.p.on(6);
-        let la = self.lookahead;
-        let mut max_gr = 0.0f32;
-        for n in 0..frames {
-            let mut level = 0.0f32;
-            for c in 0..ch {
-                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
-                let s = match self.sc.get_mut(c) {
-                    Some(f) if hpf => f.process_sample(x),
-                    _ => x,
-                };
-                if s.is_finite() {
-                    level = level.max(s.abs());
-                }
-            }
-            let gr = self.gain_for(level);
-            max_gr = max_gr.max(gr);
-            let g = db_to_gain(-gr) * self.makeup.next();
-            let m = self.mix.next();
-            for c in 0..ch {
-                let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                d.push(*x);
-                let dry = if la == 0 { *x } else { d.tap(la + 1) };
-                *x = dry * (1.0 - m) + dry * g * m;
-            }
-        }
-        self.gr_meter = max_gr;
+        self.run_block(io, None, frames);
+    }
+
+    fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], sidechain: Option<&[Vec<f32>]>, frames: usize) {
+        self.run_block(io, sidechain, frames);
     }
 
     fn latency(&self) -> usize {
@@ -200,13 +252,15 @@ impl Plugin for Compressor {
 
 // ---------------------------------------------------------------------------------------------
 
-static GATE_PARAMS: [ParamInfo; 6] = [
+static GATE_PARAMS: [ParamInfo; 8] = [
     lin("threshold", "Threshold", -80.0, 0.0, -40.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 100.0, Unit::Ratio),
     lin("range", "Range", 0.0, 80.0, 80.0, Unit::Db),
     log("attack", "Attack", 0.01, 100.0, 0.5, Unit::Ms),
     lin("hold", "Hold", 0.0, 2000.0, 50.0, Unit::Ms),
     log("release", "Release", 1.0, 4000.0, 100.0, Unit::Ms),
+    lin("hysteresis", "Hysteresis", 0.0, 12.0, 2.0, Unit::Db),
+    lin("lookahead", "Lookahead", 0.0, 10.0, 0.0, Unit::Ms),
 ];
 
 pub static GATE_INFO: PluginInfo = PluginInfo {
@@ -219,13 +273,16 @@ pub static GATE_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Downward expander / gate with hold.
+/// Downward expander / gate with hold, hysteresis (prevents chatter) and optional lookahead.
 pub struct ExpanderGate {
     p: Params,
     sr: f32,
     ch: usize,
+    delay: Vec<DelayLine>,
+    lookahead: usize,
     env: f32,
     env_rel: f32,
+    open: bool,
     gr: f32,
     att: f32,
     rel: f32,
@@ -246,8 +303,11 @@ impl ExpanderGate {
             p: Params::new(&GATE_PARAMS),
             sr: 48_000.0,
             ch: 0,
+            delay: Vec::new(),
+            lookahead: 0,
             env: 0.0,
             env_rel: 0.0,
+            open: false,
             gr: 0.0,
             att: 0.0,
             rel: 0.0,
@@ -264,6 +324,8 @@ impl ExpanderGate {
         self.rel = time_coef(self.p.v(5), self.sr);
         self.hold = ms_to_samples(self.p.v(4), self.sr) as usize;
         self.env_rel = time_coef(5.0, self.sr);
+        let max = self.delay.first().map(|d| d.max_delay() as usize).unwrap_or(0);
+        self.lookahead = (ms_to_samples(self.p.v(7), self.sr).round() as usize).min(max);
     }
 
     /// Returns the gain reduction (dB ≥ 0) for one frame given the linked peak level.
@@ -272,8 +334,17 @@ impl ExpanderGate {
         let level = if level.is_finite() { level } else { 0.0 };
         self.env = level.max(self.env * self.env_rel);
         let ldb = gain_to_db(self.env);
-        let thr = self.p.v(0);
-        let mut target = if ldb < thr { ((thr - ldb) * (self.p.v(1) - 1.0)).min(self.p.v(2)) } else { 0.0 };
+        let open_thr = self.p.v(0);
+        let close_thr = open_thr - self.p.v(6);
+        if self.open {
+            if ldb < close_thr {
+                self.open = false;
+            }
+        } else if ldb >= open_thr {
+            self.open = true;
+        }
+        let eff_thr = if self.open { close_thr } else { open_thr };
+        let mut target = if !self.open && ldb < eff_thr { ((eff_thr - ldb) * (self.p.v(1) - 1.0)).min(self.p.v(2)) } else { 0.0 };
         if target <= 0.0 {
             self.hold_left = self.hold;
         } else if target > self.gr && self.hold_left > 0 {
@@ -288,6 +359,34 @@ impl ExpanderGate {
         }
         self.gr
     }
+
+    fn run_block(&mut self, io: &mut [Vec<f32>], sidechain: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.ch.min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let la = self.lookahead;
+        let mut max_gr = 0.0f32;
+        for n in 0..frames {
+            let level = match sidechain {
+                Some(sc) if !sc.is_empty() => sc.iter().filter_map(|b| b.get(n)).fold(0.0f32, |m, v| m.max(v.abs())),
+                _ => io.iter().take(ch).filter_map(|b| b.get(n)).fold(0.0f32, |m, v| m.max(v.abs())),
+            };
+            let gr = self.tick(level);
+            max_gr = max_gr.max(gr);
+            let g = db_to_gain(-gr);
+            for c in 0..ch {
+                let Some(buf) = io.get_mut(c) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                if let Some(d) = self.delay.get_mut(c) {
+                    d.push(*x);
+                    let src = if la == 0 { *x } else { d.tap(la + 1) };
+                    *x = src * g;
+                } else {
+                    *x *= g;
+                }
+            }
+        }
+        self.gr_meter = max_gr;
+    }
 }
 
 impl Plugin for ExpanderGate {
@@ -296,33 +395,37 @@ impl Plugin for ExpanderGate {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         self.ch = sane_channels(channels);
+        let max = ms_to_samples(10.0, self.sr).ceil() as usize + 2;
+        self.delay = (0..self.ch)
+            .map(|_| {
+                let mut d = DelayLine::default();
+                d.allocate(max);
+                d
+            })
+            .collect();
         self.update();
         self.reset();
     }
 
     fn reset(&mut self) {
+        self.delay.iter_mut().for_each(DelayLine::clear);
         self.env = 0.0;
+        self.open = false;
         self.gr = 0.0;
         self.hold_left = 0;
         self.gr_meter = 0.0;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.ch.min(io.len());
-        let frames = frames_in(io, frames, ch);
-        let mut max_gr = 0.0f32;
-        for n in 0..frames {
-            let level = io.iter().take(ch).filter_map(|b| b.get(n)).fold(0.0f32, |m, v| m.max(v.abs()));
-            let gr = self.tick(level);
-            max_gr = max_gr.max(gr);
-            let g = db_to_gain(-gr);
-            for b in io.iter_mut().take(ch) {
-                if let Some(x) = b.get_mut(n) {
-                    *x *= g;
-                }
-            }
-        }
-        self.gr_meter = max_gr;
+        self.run_block(io, None, frames);
+    }
+
+    fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], sidechain: Option<&[Vec<f32>]>, frames: usize) {
+        self.run_block(io, sidechain, frames);
+    }
+
+    fn latency(&self) -> usize {
+        self.lookahead
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -332,11 +435,12 @@ impl Plugin for ExpanderGate {
 
 // ---------------------------------------------------------------------------------------------
 
-static DEESS_PARAMS: [ParamInfo; 4] = [
+static DEESS_PARAMS: [ParamInfo; 5] = [
     log("freq", "Freq", 2000.0, 16000.0, 6000.0, Unit::Hz),
     lin("range", "Range", 0.0, 40.0, 10.0, Unit::Db),
     lin("threshold", "Threshold", -60.0, 0.0, -30.0, Unit::Db),
     toggle("listen", "Listen", false),
+    choice("mode", "Mode", &["Shelf", "Bell"], 0),
 ];
 
 pub static DEESS_INFO: PluginInfo = PluginInfo {
@@ -349,9 +453,8 @@ pub static DEESS_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Dynamic-EQ de-esser: a high-pass sidechain detects sibilance and a high shelf at `freq`
-/// dips by up to `range` dB while it exceeds the threshold. At rest the shelf is flat, so the
-/// signal passes untouched.
+/// Dynamic-EQ de-esser: detects sibilance in a high-pass or narrow band-pass sidechain and
+/// dips either a high shelf or surgical bell at `freq` by up to `range` dB.
 pub struct DeEsser {
     p: Params,
     sr: f32,
@@ -391,16 +494,28 @@ impl DeEsser {
         self.att = time_coef(0.5, self.sr);
         self.rel = time_coef(60.0, self.sr);
         let f = self.p.v(0);
+        let bell = self.p.choice(4) == 1;
         let sr = self.sr;
         for b in &mut self.hp {
-            b.set(FilterType::HighPass, f, std::f32::consts::FRAC_1_SQRT_2, 0.0, sr);
+            if bell {
+                b.set(FilterType::BandPass, f, 2.2, 0.0, sr);
+            } else {
+                b.set(FilterType::HighPass, f, std::f32::consts::FRAC_1_SQRT_2, 0.0, sr);
+            }
         }
         self.set_shelf(self.shelf_gr);
     }
 
     fn set_shelf(&mut self, gr: f32) {
         self.shelf_gr = gr;
-        let c = if gr < 0.01 { Coeffs::IDENTITY } else { Coeffs::design(FilterType::HighShelf, self.p.v(0) * 0.8, 0.8, -gr, self.sr) };
+        let bell = self.p.choice(4) == 1;
+        let c = if gr < 0.01 {
+            Coeffs::IDENTITY
+        } else if bell {
+            Coeffs::design(FilterType::Peak, self.p.v(0), 2.2, -gr, self.sr)
+        } else {
+            Coeffs::design(FilterType::HighShelf, self.p.v(0) * 0.8, 0.8, -gr, self.sr)
+        };
         for b in &mut self.shelf {
             b.coeffs = c;
         }

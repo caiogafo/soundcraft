@@ -53,6 +53,18 @@ pub(super) fn save_session_bundle(e: &mut Engine, path: &str) -> Result<usize> {
 /// `.scraft`, whose audio is then reported missing. Returns the missing media, like
 /// [`open_session`].
 pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Vec<String>> {
+    if Path::new(name).extension().and_then(OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("ptx") || ext.eq_ignore_ascii_case("ptf")) {
+        super::session_size(name, bytes.len() as u64, false)?;
+        let s = super::ptx::parse_ptx(bytes, Path::new(name))?;
+        let mut missing: Vec<String> = s.sources.iter().map(|src| src.path.clone()).collect();
+        missing.extend(s.videos.iter().map(|v| v.path.clone()));
+        e.replace_session(s);
+        e.path = None;
+        for m in &missing {
+            e.message(format!("missing media: {m}"));
+        }
+        return Ok(missing);
+    }
     let (text, mut files) = if bytes.starts_with(b"PK\x03\x04") {
         read_bundle(bytes, BUNDLE_LIMITS)?
     } else {

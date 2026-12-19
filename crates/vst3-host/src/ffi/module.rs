@@ -4,8 +4,8 @@ use super::instance::Instance;
 use super::process::{EventList, ParamChanges};
 use super::{
     Arc, AtomicBool, AtomicUsize, ComPtr, ComWrapper, Duration, EVENT_CAP, FUnknown, IComponentTrait, IConnectionPointTrait, IEditControllerTrait,
-    IPluginBaseTrait, IPluginFactory2Trait, IPluginFactoryTrait, Interface, MAX_CLASSES, ManuallyDrop, Mutex, OnceLock, Ordering, PARAM_QUEUE_CAP,
-    Path, PathBuf, PoisonError, TryLockError, Vst3Error, c_char, c_int, c_void, mpsc, ok, read_c8, sb, scan, sv,
+    IPluginBaseTrait, IPluginFactory2Trait, IPluginFactory3Trait, IPluginFactoryTrait, Interface, MAX_CLASSES, ManuallyDrop, Mutex, OnceLock,
+    Ordering, PARAM_QUEUE_CAP, Path, PathBuf, PoisonError, TryLockError, Vst3Error, c_char, c_int, c_void, mpsc, ok, read_c8, sb, scan, sv,
 };
 
 // ---- loaded binaries -----------------------------------------------------------------------
@@ -444,6 +444,10 @@ impl Bundle {
         let err = |m: &str| Vst3Error::Instantiate(name.clone(), m.to_string());
         let host = ComWrapper::new(HostContext::default());
         let host_unknown = host.as_com_ref::<sv::IHostApplication>().ok_or_else(|| err("host context"))?.upcast::<FUnknown>().as_ptr();
+        if let Some(f3) = self.factory.cast::<sb::IPluginFactory3>() {
+            // SAFETY: valid factory; `host_unknown` is a live `IHostApplication` / `FUnknown`.
+            unsafe { f3.setHostContext(host_unknown) };
+        }
         let component = self.create::<sv::IComponent>(cid).ok_or_else(|| err("factory cannot create the component"))?;
         // SAFETY: fresh component; the host context outlives it (owned by the returned Instance).
         if !ok(unsafe { component.initialize(host_unknown) }) {
@@ -460,6 +464,7 @@ impl Bundle {
             processing: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
+            sample_size: sv::SymbolicSampleSizes_::kSample32 as i32,
             in_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
             out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
             in_events: ComWrapper::new(EventList::new(EVENT_CAP)),

@@ -1,5 +1,8 @@
 use super::instances::PluginFailures;
 
+/// Number of per-insert gain-reduction slots tracked without audio-thread allocation.
+pub const METER_INSERT_SLOTS: usize = 10;
+
 /// Peak meter values for one strip (linear, per channel). [`MixEngine`] measures one block; a
 /// realtime host folds blocks together with [`StripMeter::accumulate`] so a reader polling less
 /// often than blocks arrive sees the highest peak since it last looked, not just the latest block.
@@ -9,8 +12,10 @@ pub struct StripMeter {
     pub peak: [f32; 2],
     /// Every channel of the strip (or of the main mix).
     pub peaks: Vec<f32>,
-    /// Gain reduction of the first dynamics insert, dB.
+    /// Gain reduction of the first active dynamics insert, dB.
     pub gain_reduction_db: f32,
+    /// Per-insert-slot gain reduction, dB (for plugin windows when multiple dynamics inserts exist).
+    pub slot_gr: [f32; METER_INSERT_SLOTS],
     pub plugin_failures: PluginFailures,
 }
 
@@ -20,6 +25,7 @@ impl StripMeter {
         self.peak = o.peak;
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
+        self.slot_gr = o.slot_gr;
         self.plugin_failures = o.plugin_failures;
     }
 
@@ -40,6 +46,9 @@ impl StripMeter {
             }
         }
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
+        for (dst, src) in self.slot_gr.iter_mut().zip(o.slot_gr) {
+            *dst = max_level(*dst, src);
+        }
         self.plugin_failures = o.plugin_failures;
     }
 
@@ -49,6 +58,7 @@ impl StripMeter {
         self.peak = [0.0; 2];
         self.peaks.iter_mut().for_each(|p| *p = 0.0);
         self.gain_reduction_db = 0.0;
+        self.slot_gr = [0.0; METER_INSERT_SLOTS];
     }
 
     pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, gr: f32) {

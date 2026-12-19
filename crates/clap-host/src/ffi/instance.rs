@@ -3,39 +3,54 @@ use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, 
 use super::gui::GuiLink;
 use super::host::HostState;
 use super::{
-    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_PROCESS_ERROR, CStr, ClapError, MAX_PARAMS, MAX_PORT_CHANNELS, MAX_PORTS, Ordering, Transport, c_char, c_void,
-    clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events, clap_istream, clap_note_port_info, clap_output_events, clap_param_info,
-    clap_plugin, clap_plugin_audio_ports, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state, clap_process,
-    read_name,
+    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_AUDIO_PORT_PREFERS_64BITS, CLAP_AUDIO_PORT_SUPPORTS_64BITS, CLAP_PROCESS_ERROR, CStr, ClapError, MAX_PARAMS,
+    MAX_PORT_CHANNELS, MAX_PORTS, Ordering, Transport, c_char, c_void, clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events,
+    clap_istream, clap_note_port_info, clap_output_events, clap_param_info, clap_plugin, clap_plugin_audio_ports, clap_plugin_latency,
+    clap_plugin_note_ports, clap_plugin_params, clap_plugin_state, clap_plugin_tail, clap_process, read_name, with_audio_thread,
 };
 use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 
 // ---- audio buffers -------------------------------------------------------------------------
 
-/// Planar f32 buffers for every audio port in one direction, with the pointer tables CLAP needs.
-/// Allocated in `new`; `process` only rewrites pointers in place (no allocation).
+/// Planar f32 (and optional f64) buffers for every audio port in one direction, with the pointer
+/// tables CLAP needs. Allocated in `new`; `process` only rewrites pointers in place (no allocation).
 pub(crate) struct PortBuffers {
     data: Vec<Vec<Vec<f32>>>,
     ptrs: Vec<Vec<*mut f32>>,
+    data64: Vec<Vec<Vec<f64>>>,
+    ptrs64: Vec<Vec<*mut f64>>,
+    port_f64: Vec<bool>,
     bufs: Vec<clap_audio_buffer>,
     frames: usize,
 }
 
-// SAFETY: the raw pointers only ever point into `data`, which this struct owns; moving the struct
-// to another thread moves that ownership with it.
+// SAFETY: the raw pointers only ever point into `data`/`data64`, which this struct owns; moving the
+// struct to another thread moves that ownership with it.
 unsafe impl Send for PortBuffers {}
 
 impl PortBuffers {
-    /// One buffer set per port, `channels[p]` channels each (capped), `frames` long.
+    /// One buffer set per port, `channels[p]` channels each (capped), `frames` long (32-bit).
     pub fn new(channels: &[u32], frames: usize) -> PortBuffers {
+        PortBuffers::new_with_flags(channels, &vec![false; channels.len()], frames)
+    }
+
+    /// One buffer set per port, using 64-bit `data64` buffers on ports where `use_f64[p]` is true.
+    pub fn new_with_flags(channels: &[u32], use_f64: &[bool], frames: usize) -> PortBuffers {
         let data: Vec<Vec<Vec<f32>>> =
             channels.iter().take(MAX_PORTS as usize).map(|&c| (0..c.min(MAX_PORT_CHANNELS)).map(|_| vec![0.0; frames]).collect()).collect();
         let ptrs = data.iter().map(|p| vec![std::ptr::null_mut(); p.len()]).collect();
+        let port_f64: Vec<bool> = (0..data.len()).map(|i| use_f64.get(i).copied().unwrap_or(false)).collect();
+        let data64: Vec<Vec<Vec<f64>>> = data
+            .iter()
+            .zip(&port_f64)
+            .map(|(p, &f64_en)| if f64_en { (0..p.len()).map(|_| vec![0.0; frames]).collect() } else { Vec::new() })
+            .collect();
+        let ptrs64 = data64.iter().map(|p| vec![std::ptr::null_mut(); p.len()]).collect();
         let bufs = data
             .iter()
             .map(|_| clap_audio_buffer { data32: std::ptr::null_mut(), data64: std::ptr::null_mut(), channel_count: 0, latency: 0, constant_mask: 0 })
             .collect();
-        PortBuffers { data, ptrs, bufs, frames }
+        PortBuffers { data, ptrs, data64, ptrs64, port_f64, bufs, frames }
     }
 
     pub fn channels(&self, port: usize) -> usize {
@@ -50,15 +65,59 @@ impl PortBuffers {
         self.data.get_mut(port).and_then(|p| p.get_mut(ch)).map(Vec::as_mut_slice)
     }
 
+    /// Converts f32 staging buffers into f64 buffers for ports using 64-bit audio (no allocation).
+    fn sync_in_f64(&mut self, frames: usize) {
+        for ((d32, d64), &f64_en) in self.data.iter().zip(self.data64.iter_mut()).zip(&self.port_f64) {
+            if !f64_en {
+                continue;
+            }
+            for (src, dst) in d32.iter().zip(d64.iter_mut()) {
+                for (&s, d) in src.iter().zip(dst.iter_mut()).take(frames) {
+                    *d = f64::from(s);
+                }
+            }
+        }
+    }
+
+    /// Converts f64 output buffers back into f32 staging buffers (no allocation).
+    fn sync_out_f64(&mut self, frames: usize) {
+        for ((d32, d64), &f64_en) in self.data.iter_mut().zip(self.data64.iter()).zip(&self.port_f64) {
+            if !f64_en {
+                continue;
+            }
+            for (dst, src) in d32.iter_mut().zip(d64.iter()) {
+                for (d, &s) in dst.iter_mut().zip(src.iter()).take(frames) {
+                    *d = s as f32;
+                }
+            }
+        }
+    }
+
     /// Points the CLAP tables at the current data (no allocation).
     fn refresh(&mut self) {
-        for ((d, p), b) in self.data.iter_mut().zip(self.ptrs.iter_mut()).zip(self.bufs.iter_mut()) {
-            for (dc, pc) in d.iter_mut().zip(p.iter_mut()) {
-                *pc = dc.as_mut_ptr();
+        for ((((d, p), (d64, p64)), &f64_en), b) in self
+            .data
+            .iter_mut()
+            .zip(self.ptrs.iter_mut())
+            .zip(self.data64.iter_mut().zip(self.ptrs64.iter_mut()))
+            .zip(&self.port_f64)
+            .zip(self.bufs.iter_mut())
+        {
+            if f64_en {
+                for (dc, pc) in d64.iter_mut().zip(p64.iter_mut()) {
+                    *pc = dc.as_mut_ptr();
+                }
+                b.data32 = std::ptr::null_mut();
+                b.data64 = p64.as_mut_ptr();
+                b.channel_count = u32::try_from(p64.len()).unwrap_or(0);
+            } else {
+                for (dc, pc) in d.iter_mut().zip(p.iter_mut()) {
+                    *pc = dc.as_mut_ptr();
+                }
+                b.data32 = p.as_mut_ptr();
+                b.data64 = std::ptr::null_mut();
+                b.channel_count = u32::try_from(p.len()).unwrap_or(0);
             }
-            b.data32 = p.as_mut_ptr();
-            b.data64 = std::ptr::null_mut();
-            b.channel_count = u32::try_from(p.len()).unwrap_or(0);
             b.constant_mask = 0;
         }
     }
@@ -71,12 +130,14 @@ impl PortBuffers {
 pub(crate) struct PortInfo {
     pub channels: u32,
     pub main: bool,
+    pub prefers_f64: bool,
 }
 
 /// One parameter as reported by `clap_plugin_params.get_info`.
 #[derive(Debug, Clone)]
 pub(crate) struct RawParam {
     pub id: u32,
+    pub cookie: usize,
     pub name: String,
     pub module: String,
     pub flags: u32,
@@ -98,6 +159,7 @@ pub(crate) struct Instance {
     pub(super) params: *const clap_plugin_params,
     pub(super) ports: *const clap_plugin_audio_ports,
     pub(super) latency: *const clap_plugin_latency,
+    pub(super) tail: *const clap_plugin_tail,
     pub(super) notes: *const clap_plugin_note_ports,
     pub(super) state_ext: *const clap_plugin_state,
     pub(super) render: *const clap_plugin_render,
@@ -200,7 +262,16 @@ impl Instance {
                 continue;
             }
             let default = if info.default_value.is_finite() { info.default_value.clamp(min, max) } else { min };
-            out.push(RawParam { id: info.id, name: read_name(&info.name), module: read_name(&info.module), flags: info.flags, min, max, default });
+            out.push(RawParam {
+                id: info.id,
+                cookie: info.cookie as usize,
+                name: read_name(&info.name),
+                module: read_name(&info.module),
+                flags: info.flags,
+                min,
+                max,
+                default,
+            });
         }
         out
     }
@@ -249,10 +320,11 @@ impl Instance {
                         info.channel_count
                     )));
                 }
-                out.push(PortInfo { channels: info.channel_count, main: info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 });
+                let prefers_f64 = (info.flags & CLAP_AUDIO_PORT_SUPPORTS_64BITS != 0) && (info.flags & CLAP_AUDIO_PORT_PREFERS_64BITS != 0);
+                out.push(PortInfo { channels: info.channel_count, main: info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0, prefers_f64 });
             } else {
                 // Keep port indices aligned: an unreadable port still needs a (silent) buffer slot.
-                out.push(PortInfo { channels: 0, main: false });
+                out.push(PortInfo { channels: 0, main: false, prefers_f64: false });
             }
         }
         Ok(out)
@@ -279,6 +351,53 @@ impl Instance {
             Some(f) => unsafe { f(self.plugin) },
             None => 0,
         }
+    }
+
+    pub fn tail(&self) -> u32 {
+        // SAFETY: see `params`.
+        match unsafe { self.tail.as_ref() }.and_then(|t| t.get) {
+            // SAFETY: valid instance.
+            Some(f) => unsafe { f(self.plugin) },
+            None => 0,
+        }
+    }
+
+    /// Flushes parameter changes into a stopped/idle plugin via `clap_plugin_params.flush`.
+    pub fn flush_params(&mut self, events: &[Event]) {
+        if self.processing {
+            return;
+        }
+        // SAFETY: see `params`.
+        let Some(flush) = (unsafe { self.params.as_ref() }).and_then(|p| p.flush) else { return };
+        self.raw.clear();
+        for e in events.iter().take(self.raw.capacity()) {
+            self.raw.push(RawEvent::from_event(e, 0));
+        }
+        let in_events = clap_input_events {
+            ctx: (&self.raw as *const Vec<RawEvent>).cast_mut().cast::<c_void>(),
+            size: Some(in_events_size),
+            get: Some(in_events_get),
+        };
+        self.out_params.clear();
+        let out_events =
+            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        // SAFETY: valid instance, not currently processing; event lists live on this frame.
+        unsafe { flush(self.plugin, &in_events, &out_events) };
+        self.push_out_params();
+    }
+
+    fn push_out_params(&mut self) {
+        if !self.out_params.is_empty()
+            && let Ok(mut edits) = self.state.edits.try_lock()
+        {
+            // Never blocks or grows: a busy UI or a full queue drops the edits.
+            for &e in &self.out_params {
+                if edits.len() < edits.capacity() {
+                    edits.push(e);
+                }
+            }
+        }
+        self.out_params.clear();
     }
 
     pub fn is_active(&self) -> bool {
@@ -353,6 +472,7 @@ impl Instance {
         for e in events.iter().take(self.raw.capacity()) {
             self.raw.push(RawEvent::from_event(e, offset));
         }
+        inputs.sync_in_f64(frames);
         inputs.refresh();
         outputs.refresh();
         let in_events = clap_input_events {
@@ -376,21 +496,12 @@ impl Instance {
             out_events: &out_events,
         };
         // SAFETY: valid, processing instance. Every buffer pointer refers to `frames` (or more)
-        // valid f32s owned by `inputs`/`outputs`, which are borrowed for the whole call; the event
-        // lists and their contexts and the transport live on this stack frame / in `self.raw`,
-        // untouched until the call returns.
-        let status = unsafe { process(self.plugin, &p) };
-        if !self.out_params.is_empty()
-            && let Ok(mut edits) = self.state.edits.try_lock()
-        {
-            // Never blocks or grows: a busy UI or a full queue drops the edits.
-            for &e in &self.out_params {
-                if edits.len() < edits.capacity() {
-                    edits.push(e);
-                }
-            }
-        }
-        self.out_params.clear();
+        // valid samples owned by `inputs`/`outputs`, which are borrowed for the whole call; the
+        // event lists and their contexts and the transport live on this stack frame / in
+        // `self.raw`, untouched until the call returns.
+        let status = with_audio_thread(|| unsafe { process(self.plugin, &p) });
+        outputs.sync_out_f64(frames);
+        self.push_out_params();
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }

@@ -10,7 +10,10 @@ impl SoundApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             return r;
         }
-        if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
+        if id.starts_with("session.save")
+            || id.starts_with("file.bounce")
+            || matches!(id, "track.save_preset" | "track.commit" | "track.freeze" | "track.duplicate" | "mix.insert_move")
+        {
             // Third-party plugins keep state the session can't see: store it first.
             self.capture_plugin_states();
         }

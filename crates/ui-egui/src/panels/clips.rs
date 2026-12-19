@@ -91,7 +91,10 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
         s.sources.iter().filter(|src| !s.pool.contains(src.id)).count()
     };
     if offline_count > 0
-        && ui.button(format!("Load into RAM ({offline_count})")).on_hover_text("Load unloaded audio clips that fit in free RAM").clicked()
+        && ui
+            .button(crate::localized_format!("Load into RAM ({count})", count = offline_count))
+            .on_hover_text(crate::localization::text("Load unloaded audio clips that fit in free RAM"))
+            .clicked()
     {
         let _ = app.run("session.load_offline", json!({}));
     }
@@ -149,44 +152,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
         };
         for (row_index, id, name, whole, color, selected) in items {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), if whole { Sense::click_and_drag() } else { Sense::click() });
-            resp.context_menu(|ui| {
-                if whole {
-                    if !app.engine.session().pool.contains(SourceId(id)) && ui.button("Load into RAM").clicked() {
-                        let _ = app.run("session.load_offline", json!({"source": id}));
-                        ui.close();
-                    }
-                    if ui.button(crate::localization::text("Place on New Track")).clicked() {
-                        let _ = app.run("clip.place_source", json!({"source": id}));
-                        ui.close();
-                    }
-                    let sel_track = app.engine.session().edit.selected_tracks.first().map(|t| t.0);
-                    if let Some(t) = sel_track
-                        && ui.button(crate::localization::text("Place on Selected Track")).clicked()
-                    {
-                        let _ = app.run("clip.place_source", json!({"source": id, "track": t}));
-                        ui.close();
-                    }
-                    ui.separator();
-                }
-                if !whole && ui.button(crate::localization::text("Auto Rename…")).clicked() {
-                    // The selected clips when the row is one of them, otherwise the row's clip.
-                    let clips = if selected { app.engine.session().edit.selected_clips.clone() } else { vec![ClipId(id)] };
-                    app.dialogs.open_auto_rename(&app.engine, clips);
-                    ui.close();
-                }
-                if ui.button(crate::localization::text("Clear…")).clicked() {
-                    let (clips, sources) = if selected {
-                        let e = &app.engine.session().edit;
-                        (e.selected_clips.clone(), e.selected_sources.clone())
-                    } else if whole {
-                        (vec![], vec![SourceId(id)])
-                    } else {
-                        (vec![ClipId(id)], vec![])
-                    };
-                    app.dialogs.open_clear(&app.engine, clips, sources);
-                    ui.close();
-                }
-            });
+            resp.context_menu(|ui| clip_row_context_menu(app, ui, id, whole, selected));
             if whole {
                 // Whole files drag onto tracks.
                 resp.dnd_set_drag_payload(crate::DragSource(id));
@@ -306,6 +272,71 @@ fn select_clip_list_row(app: &mut SoundApp, rows: &[ClipRow], row_index: usize, 
     let edit = &mut app.engine.session_mut().edit;
     edit.selected_sources = sources;
     edit.selected_clips = clips;
+}
+
+fn clip_row_context_menu(app: &mut SoundApp, ui: &mut Ui, id: u64, whole: bool, selected: bool) {
+    if whole {
+        if !app.engine.session().pool.contains(SourceId(id)) && ui.button(crate::localization::text("Load into RAM")).clicked() {
+            let _ = app.run("session.load_offline", json!({"source": id}));
+            ui.close();
+        }
+        if ui.button(crate::localization::text("Place on New Track")).clicked() {
+            let _ = app.run("clip.place_source", json!({"source": id}));
+            ui.close();
+        }
+        let sel_track = app.engine.session().edit.selected_tracks.first().map(|t| t.0);
+        if let Some(t) = sel_track
+            && ui.button(crate::localization::text("Place on Selected Track")).clicked()
+        {
+            let _ = app.run("clip.place_source", json!({"source": id, "track": t}));
+            ui.close();
+        }
+        ui.separator();
+    } else {
+        let clips: Vec<ClipId> = if selected && !app.engine.session().edit.selected_clips.is_empty() {
+            app.engine.session().edit.selected_clips.clone()
+        } else {
+            vec![ClipId(id)]
+        };
+        let (offline, all_muted) = {
+            let s = app.engine.session();
+            let mut off = Vec::new();
+            for src in clips.iter().filter_map(|cid| s.find_clip(*cid).and_then(|(_, cl)| cl.source())) {
+                if !s.pool.contains(src) && !off.contains(&src.0) {
+                    off.push(src.0);
+                }
+            }
+            let muted = !clips.is_empty() && clips.iter().all(|cid| s.find_clip(*cid).is_some_and(|(_, cl)| cl.muted));
+            (off, muted)
+        };
+        if !offline.is_empty() && ui.button(crate::localization::text("Load Audio (RAM)")).clicked() {
+            for src in offline {
+                let _ = app.run("session.load_offline", json!({"source": src}));
+            }
+            ui.close();
+        }
+        if ui.button(crate::localization::text(if all_muted { "Unmute" } else { "Mute" })).clicked() {
+            let ids: Vec<u64> = clips.iter().map(|c| c.0).collect();
+            let _ = app.run("edit.mute_clips", json!({"clips": ids}));
+            ui.close();
+        }
+        if ui.button(crate::localization::text("Auto Rename…")).clicked() {
+            app.dialogs.open_auto_rename(&app.engine, clips);
+            ui.close();
+        }
+    }
+    if ui.button(crate::localization::text("Clear…")).clicked() {
+        let (clips, sources) = if selected {
+            let e = &app.engine.session().edit;
+            (e.selected_clips.clone(), e.selected_sources.clone())
+        } else if whole {
+            (vec![], vec![SourceId(id)])
+        } else {
+            (vec![ClipId(id)], vec![])
+        };
+        app.dialogs.open_clear(&app.engine, clips, sources);
+        ui.close();
+    }
 }
 
 #[cfg(test)]

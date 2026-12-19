@@ -319,11 +319,13 @@ pub(super) fn ai_window(app: &mut SoundApp, ctx: &egui::Context) {
                 if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
                     send_now = true;
                 }
-                if ui
-                    .add_enabled(
-                        !busy && !rt.prompt.trim().is_empty(),
-                        egui::Button::new(crate::localization::text("Send")).min_size(vec2(60.0, 52.0)),
-                    )
+                if busy {
+                    if ui.button(crate::localization::text("Cancel")).clicked() {
+                        rt.pending = None;
+                        rt.history.push(ChatEntry { is_user: false, text: "Canceled.".into(), audio_note: None });
+                    }
+                } else if ui
+                    .add_enabled(!rt.prompt.trim().is_empty(), egui::Button::new(crate::localization::text("Send")).min_size(vec2(60.0, 52.0)))
                     .clicked()
                 {
                     send_now = true;

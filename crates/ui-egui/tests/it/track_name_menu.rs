@@ -39,3 +39,35 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     right_click(&mut h, pos2(strip.center().x, 900.0 - 17.0));
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
 }
+
+/// Hiding a track flips the Track List context menu labels dynamically to "Show" and
+/// "Show and Make Active", and clicking "Show and Make Active" restores visibility and activity.
+#[test]
+fn hidden_track_context_menu_shows_show_and_make_active() {
+    let mut engine = soundcraft_engine::Engine::default();
+    let tid = engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+    engine.execute("track.hide_and_make_inactive", &serde_json::json!({"tracks": [tid]})).unwrap();
+    let tr = engine.session().track(soundcraft_model::TrackId(tid)).unwrap();
+    assert!(tr.hidden && tr.inactive);
+
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.show_tracks_list = true;
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let track_row = h.get_by_label("Voice").rect();
+    right_click(&mut h, track_row.center());
+    assert!(h.query_by_label("Make Active").is_some(), "inactive track shows Make Active");
+    assert!(h.query_by_label("Show").is_some(), "hidden track shows Show instead of Hide");
+    assert!(h.query_by_label("Show and Make Active").is_some(), "hidden track shows Show and Make Active");
+
+    h.get_by_label("Show and Make Active").click();
+    h.run_steps(3);
+    let tr = h.state().engine.session().track(soundcraft_model::TrackId(tid)).unwrap();
+    assert!(!tr.hidden && !tr.inactive, "Show and Make Active restores hidden=false, inactive=false");
+}

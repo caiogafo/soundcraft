@@ -311,6 +311,152 @@ pub(crate) fn note_hz(note: f32) -> f32 {
     440.0 * 2f32.powf((note - 69.0) / 12.0)
 }
 
+/// First-order polyphase allpass section `H(z) = (a + z^-1) / (1 + a*z^-1)` for half-band IIR
+/// oversampling.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ap1 {
+    x1: f32,
+    y1: f32,
+}
+
+impl Ap1 {
+    #[inline]
+    fn tick(&mut self, x: f32, a: f32) -> f32 {
+        let y = a * (x - self.y1) + self.x1;
+        self.x1 = x;
+        self.y1 = flush(y);
+        self.y1
+    }
+}
+
+/// 2× half-band polyphase IIR upsampler/downsampler (2×3-stage elliptic allpass branches; >80 dB
+/// stopband attenuation, zero audio-thread allocation).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HalfBand2x {
+    up_a: [Ap1; 3],
+    up_b: [Ap1; 3],
+    dn_a: [Ap1; 3],
+    dn_b: [Ap1; 3],
+    dn_delay: f32,
+}
+
+// Half-band elliptic allpass coefficients (transition band ~0.10 fs, >80 dB stopband rejection).
+const HB_A: [f32; 3] = [0.079_866_43, 0.545_353_65, 0.903_647_8];
+const HB_B: [f32; 3] = [0.283_829_34, 0.759_426_36, 0.979_884_7];
+
+impl HalfBand2x {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Upsamples 1 sample into 2 oversampled samples.
+    #[inline]
+    pub(crate) fn upsample(&mut self, x: f32) -> [f32; 2] {
+        let mut a = x;
+        for (ap, &c) in self.up_a.iter_mut().zip(&HB_A) {
+            a = ap.tick(a, c);
+        }
+        let mut b = x;
+        for (ap, &c) in self.up_b.iter_mut().zip(&HB_B) {
+            b = ap.tick(b, c);
+        }
+        [a, b]
+    }
+
+    /// Downsamples 2 oversampled samples back into 1 base-rate sample.
+    #[inline]
+    pub(crate) fn downsample(&mut self, s: [f32; 2]) -> f32 {
+        let mut a = s[0];
+        for (ap, &c) in self.dn_a.iter_mut().zip(&HB_A) {
+            a = ap.tick(a, c);
+        }
+        let mut b = self.dn_delay;
+        self.dn_delay = s[1];
+        for (ap, &c) in self.dn_b.iter_mut().zip(&HB_B) {
+            b = ap.tick(b, c);
+        }
+        flush(0.5 * (a + b))
+    }
+}
+
+/// 4× zero-allocation oversampler built from two cascaded [`HalfBand2x`] stages.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Oversampler4x {
+    s1: HalfBand2x,
+    s2: HalfBand2x,
+}
+
+impl Oversampler4x {
+    pub(crate) fn reset(&mut self) {
+        self.s1.reset();
+        self.s2.reset();
+    }
+
+    /// Processes one sample through a nonlinear function `f` at 4× sample rate.
+    #[inline]
+    pub(crate) fn process(&mut self, x: f32, mut f: impl FnMut(f32) -> f32) -> f32 {
+        let [u0, u1] = self.s1.upsample(x);
+        let [a0, a1] = self.s2.upsample(u0);
+        let [b0, b1] = self.s2.upsample(u1);
+        let d0 = self.s2.downsample([f(a0), f(a1)]);
+        let d1 = self.s2.downsample([f(b0), f(b1)]);
+        self.s1.downsample([d0, d1])
+    }
+}
+
+/// O(1) sliding-window minimum tracker (monotonic deque) for lookahead limiters.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowMin {
+    buf: Vec<(u64, f32)>,
+    head: usize,
+    len: usize,
+    clock: u64,
+}
+
+impl WindowMin {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { buf: vec![(0, 1.0); cap.max(1)], head: 0, len: 0, clock: 0 }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.clock = 0;
+    }
+
+    pub(crate) fn push(&mut self, req: f32, window: usize) -> f32 {
+        let cap = self.buf.len();
+        let t = self.clock;
+        self.clock = t.saturating_add(1);
+        if cap == 0 {
+            return req.min(1.0);
+        }
+        let w = window.max(1) as u64;
+        let wrap = |i: usize| if i < cap { i } else { i % cap };
+        while self.len > 0 && self.buf.get(self.head).is_some_and(|&(at, _)| at.saturating_add(w) <= t) {
+            self.head = wrap(self.head + 1);
+            self.len -= 1;
+        }
+        if !req.is_nan() {
+            while self.len > 0 && self.buf.get(wrap(self.head + self.len - 1)).is_some_and(|&(_, v)| v >= req) {
+                self.len -= 1;
+            }
+            if self.len == cap {
+                self.head = wrap(self.head + 1);
+                self.len -= 1;
+            }
+            if let Some(slot) = self.buf.get_mut(wrap(self.head + self.len)) {
+                *slot = (t, req);
+                self.len += 1;
+            }
+        }
+        match self.buf.get(self.head) {
+            Some(&(_, v)) if self.len > 0 => v.min(1.0),
+            _ => 1.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

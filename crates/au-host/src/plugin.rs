@@ -101,6 +101,10 @@ impl Plugin for AuPlugin {
         }
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        self.inst.set_offline(offline);
+    }
+
     fn reset(&mut self) {
         self.events.clear();
         self.held = [false; 128];
@@ -141,6 +145,7 @@ impl Plugin for AuPlugin {
         }
         let max = self.inst.max_frames();
         let au_ch = self.inst.channels();
+        let au_in_ch = self.inst.in_channels();
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
         for e in &mut self.events {
             e.time = e.time.min(last);
@@ -149,7 +154,7 @@ impl Plugin for AuPlugin {
         while start < frames {
             let n = (frames - start).min(max);
             if self.has_input {
-                for c in 0..au_ch {
+                for c in 0..au_in_ch {
                     let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
                     if let (Some(src), Some(dst)) = (src, self.inst.input_mut(c).and_then(|d| d.get_mut(..n))) {
                         dst.copy_from_slice(src);

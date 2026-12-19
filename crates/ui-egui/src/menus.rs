@@ -69,7 +69,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.time_ops", "Time Operations", "", Some("Alt+1")),
     ("window.midi_ops", "MIDI Operations", "", Some("Alt+3")),
     ("window.rtp", "MIDI Real-Time Properties", "", Some("Alt+4")),
+    ("window.hardware_setup", "Hardware Setup", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
+    ("window.disk_allocation", "Disk Allocation", "", None),
+    ("window.peripherals", "Peripherals", "", None),
+    ("window.video_sync_offset", "Video Sync Offset", "", None),
+    ("window.click_countoff", "Click/Countoff", "", None),
+    ("window.current_timecode", "Current Timecode Position", "", None),
+    ("window.current_feet_frames", "Current Feet+Frames Position", "", None),
+    ("window.external_tc_offset", "External Timecode Offset", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     // The dispatcher resolves the physical macOS Control chord. On Windows/Linux the host
@@ -85,6 +93,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme", "Appearance", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
+    ("ui.preference", "Preference", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -310,6 +319,16 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                     if c.path == "File > Open" {
                                         crate::recent::menu(app, ui);
                                     }
+                                    if matches!(
+                                        c.path.as_str(),
+                                        "Setup > Disk Allocation..."
+                                            | "Setup > Machine Track Arming Profiles..."
+                                            | "Setup > Video Sync Offset..."
+                                            | "Setup > External Timecode Offset..."
+                                            | "Setup > MIDI"
+                                    ) {
+                                        ui.separator();
+                                    }
                                 }
                                 if root.path == "AudioSuite" {
                                     ui.menu_button("SoundCraft Suite", |ui| {
@@ -330,6 +349,11 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                     });
+                                    ui.separator();
+                                    if let Some(id) = crate::mix_window::plugin_menu::hosted_menus(ui, false) {
+                                        app.ui.audiosuite = Some(id);
+                                        ui.close();
+                                    }
                                     ui.separator();
                                     ui.label(
                                         egui::RichText::new(crate::localization::text("Processes selected clips offline")).small().color(t.text_dim),
@@ -568,13 +592,26 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.workspace") => app.ui.show_workspace,
         Some("window.configurations") => app.ui.show_configurations,
         Some("window.io_setup") => app.ui.show_io_setup,
+        Some("window.hardware_setup") => app.ui.show_hardware_setup,
         Some("window.playback_engine") => app.ui.show_playback_engine,
+        Some("window.disk_allocation") => app.ui.show_disk_allocation,
+        Some("window.peripherals") => app.ui.show_peripherals,
+        Some("window.video_sync_offset") => app.ui.show_video_sync_offset,
+        Some("window.click_countoff") => app.ui.show_click_countoff,
         Some("window.shortcuts") => app.ui.show_shortcuts,
         Some("window.renderer") => app.extra.show_renderer,
         Some("window.ai_assistant") => app.extra.show_ai_assistant,
         Some("window.ui_customization") => app.extra.show_ui_customization,
         Some("window.config_auto_update") => app.extra.auto_update_config,
         Some("view.mix_section") => path.rsplit(" > ").next().map(mix_section_id).is_some_and(|s| app.ui.mix_views.iter().any(|v| v == s)),
+        Some("track.change_width") => {
+            !e.selected_tracks.is_empty()
+                && e.selected_tracks.iter().all(|id| app.engine.session().track(*id).is_some_and(|t| t.format.label().eq_ignore_ascii_case(leaf)))
+        }
+        Some("clip.rating") => {
+            let cs = selected_menu_clips(app.engine.session());
+            leaf.parse::<u8>().ok().is_some_and(|r| !cs.is_empty() && cs.iter().all(|c| c.rating == r))
+        }
         _ => false,
     }
 }
@@ -638,9 +675,16 @@ fn params_for(path: &str, id: &str) -> Value {
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
-    ("Setup > Hardware...", "window.playback_engine"),
+    ("Setup > Hardware...", "window.hardware_setup"),
     ("Setup > Playback Engine...", "window.playback_engine"),
+    ("Setup > Disk Allocation...", "window.disk_allocation"),
+    ("Setup > Peripherals...", "window.peripherals"),
     ("Setup > I/O...", "window.io_setup"),
+    ("Setup > Video Sync Offset...", "window.video_sync_offset"),
+    ("Setup > Current Feet+Frames Position...", "window.current_feet_frames"),
+    ("Setup > Current Timecode Position...", "window.current_timecode"),
+    ("Setup > External Timecode Offset...", "window.external_tc_offset"),
+    ("Setup > Click/Countoff...", "window.click_countoff"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
     ("Setup > Session", "setup.session"),
     ("Event > Beat Detective", "window.beat_detective"),
@@ -655,20 +699,87 @@ pub fn shortcut_for(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
 
-/// Undo and Redo name the step they would undo or redo; other items keep their catalog label.
+fn selected_menu_clips(s: &soundcraft_model::Session) -> Vec<&soundcraft_model::Clip> {
+    let ed = &s.edit;
+    if !ed.selected_clips.is_empty() {
+        return ed.selected_clips.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| c)).collect();
+    }
+    if ed.selection.is_empty() {
+        return Vec::new();
+    }
+    s.tracks.iter().filter(|t| ed.selected_tracks.contains(&t.id)).flat_map(|t| t.clips()).filter(|c| c.range().overlaps(&ed.selection)).collect()
+}
+
+/// Dynamic menu labels reflecting current undo/redo, selected track state, group state, and clip state.
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
-    match id? {
-        "edit.undo" => Some(e.undo_label().map_or_else(
-            || crate::localization::text("Can't Undo").into(),
-            |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)),
-        )),
-        "edit.redo" => Some(e.redo_label().map_or_else(
-            || crate::localization::text("Can't Redo").into(),
-            |l| crate::localized_format!("Redo {l}", l = crate::localization::text(l)),
-        )),
-        _ => None,
-    }
+    let s = e.session();
+    let tracks = || -> Vec<&soundcraft_model::Track> { s.edit.selected_tracks.iter().filter_map(|id| s.track(*id)).collect() };
+    let key = match id? {
+        "edit.undo" => {
+            return Some(e.undo_label().map_or_else(
+                || crate::localization::text("Can't Undo").into(),
+                |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)),
+            ));
+        }
+        "edit.redo" => {
+            return Some(e.redo_label().map_or_else(
+                || crate::localization::text("Can't Redo").into(),
+                |l| crate::localized_format!("Redo {l}", l = crate::localization::text(l)),
+            ));
+        }
+        "track.make_inactive" => {
+            let ts = tracks();
+            if !ts.is_empty() && ts.iter().all(|t| t.inactive) { "Make Active" } else { "Make Inactive" }
+        }
+        "track.hide" => {
+            let ts = tracks();
+            if !ts.is_empty() && ts.iter().all(|t| t.hidden) { "Show" } else { "Hide" }
+        }
+        "track.hide_and_make_inactive" => {
+            let ts = tracks();
+            if !ts.is_empty() && ts.iter().all(|t| t.hidden) { "Show and Make Active" } else { "Hide and Make Inactive" }
+        }
+        "track.freeze" => {
+            let ts = tracks();
+            if !ts.is_empty() && ts.iter().all(|t| t.frozen) { "Unfreeze" } else { "Freeze" }
+        }
+        "track.groups_suspend_all" => {
+            if !s.groups.is_empty() && s.groups.iter().all(|g| !g.active) {
+                "Resume All Groups"
+            } else {
+                "Suspend All Groups"
+            }
+        }
+        "edit.mute_clips" => {
+            let cs = selected_menu_clips(s);
+            if !cs.is_empty() && cs.iter().all(|c| c.muted) { "Unmute" } else { "Mute" }
+        }
+        "clip.edit_lock" => {
+            let cs = selected_menu_clips(s);
+            if cs.is_empty() {
+                return None;
+            }
+            if cs.iter().all(|c| c.edit_locked) { "Edit Unlock" } else { "Edit Lock" }
+        }
+        "clip.time_lock" => {
+            let cs = selected_menu_clips(s);
+            if cs.is_empty() {
+                return None;
+            }
+            if cs.iter().all(|c| c.time_locked) { "Time Unlock" } else { "Time Lock" }
+        }
+        "clip.effects_bypass" => {
+            let cs = selected_menu_clips(s);
+            if !cs.is_empty() && cs.iter().all(|c| s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0))) {
+                "Unbypass Clip Effects"
+            } else {
+                "Bypass Clip Effects"
+            }
+        }
+        _ => return None,
+    };
+    Some(crate::localization::text(key).to_string())
 }
 
 /// Menu-style invocation: may open a dialog.
@@ -804,7 +915,24 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),
         "window.midi_ops" => toggle(&mut app.ui.show_midi_ops),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
+        "window.hardware_setup" => toggle(&mut app.ui.show_hardware_setup),
         "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
+        "window.disk_allocation" => toggle(&mut app.ui.show_disk_allocation),
+        "window.peripherals" => toggle(&mut app.ui.show_peripherals),
+        "window.video_sync_offset" => toggle(&mut app.ui.show_video_sync_offset),
+        "window.click_countoff" => toggle(&mut app.ui.show_click_countoff),
+        "window.current_timecode" => {
+            app.ui.show_setup_position = Some("setup.current_timecode".into());
+            json!({"value": true})
+        }
+        "window.current_feet_frames" => {
+            app.ui.show_setup_position = Some("setup.current_feet_frames".into());
+            json!({"value": true})
+        }
+        "window.external_tc_offset" => {
+            app.ui.show_setup_position = Some("setup.external_tc_offset".into());
+            json!({"value": true})
+        }
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
         "setup.preferences" => {
@@ -941,6 +1069,33 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 app.engine.set_history_limit(app.ui.undo_levels);
             }
             json!({"levels": app.ui.undo_levels})
+        }
+        "ui.preference" => {
+            let Some(key) = p.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty() && k.len() <= 160) else {
+                return Some(Err("`key` required (1..=160 chars)".into()));
+            };
+            if let Some(b) = p.get("bool").and_then(Value::as_bool) {
+                app.ui.pref_values.bools.insert(key.to_string(), b);
+                app.recent_changed = true;
+                return Some(Ok(json!({"key": key, "bool": b})));
+            }
+            if let Some(s) = p.get("string").and_then(Value::as_str) {
+                let bounded: String = s.chars().take(512).collect();
+                app.ui.pref_values.strings.insert(key.to_string(), bounded.clone());
+                app.recent_changed = true;
+                return Some(Ok(json!({"key": key, "string": bounded})));
+            }
+            if p.get("reset").and_then(Value::as_bool) == Some(true) {
+                app.ui.pref_values.bools.remove(key);
+                app.ui.pref_values.strings.remove(key);
+                app.recent_changed = true;
+                return Some(Ok(json!({"key": key, "reset": true})));
+            }
+            json!({
+                "key": key,
+                "bool": app.ui.pref_values.bools.get(key),
+                "string": app.ui.pref_values.strings.get(key),
+            })
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

@@ -252,8 +252,9 @@ impl Player {
                 );
                 match opened {
                     Some((config, Opened { stream, tx, grx, fault })) => {
-                        if !cfg.output_map.is_empty() {
-                            let _ = tx.send(Cmd::OutputMap(cfg.output_map.clone()));
+                        let map = cfg.sanitized_output_map();
+                        if !map.is_empty() {
+                            let _ = tx.send(Cmd::OutputMap(map));
                         }
                         let rate = config.sample_rate;
                         let channels = usize::from(config.channels);
@@ -431,7 +432,8 @@ impl Player {
 
     /// Updates the live render-channel -> physical-output-channel mapping.
     pub fn set_output_map(&self, map: Vec<Option<usize>>) {
-        let _ = self.tx.send(Cmd::OutputMap(map));
+        let cfg = AudioConfig { output_map: map, ..Default::default() };
+        let _ = self.tx.send(Cmd::OutputMap(cfg.sanitized_output_map()));
     }
 
     /// Opens the plugin's own editor window. Main thread only.

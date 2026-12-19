@@ -14,15 +14,88 @@ const MAX_CHANNELS: usize = 64;
 /// An `unsynced` slot with no value waiting (a NaN pattern, which `set_param` never stores).
 const SYNCED: u64 = u64::MAX;
 
+/// Number of monotonic samples cached for audio-thread plain -> normalized conversion without
+/// ever touching `IEditController` off the UI thread.
+const LUT_STEPS: usize = 256;
+
 /// How a SoundCraft parameter value maps to the VST3 normalized value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Mapping {
     /// Toggle/choice index `0..=steps` ↔ `index / steps`.
     Stepped(f64),
-    /// Plain value through the controller's `plainParamToNormalized`.
-    Plain,
+    /// Exact linear plain range returned by the controller (zero LUT, recognized by `value_text`).
+    PlainLinear,
+    /// Exact exponential/logarithmic curve `min * ratio.powf(n)` (e.g. Hz, ms).
+    Log { min: f64, ratio: f64 },
+    /// Plain value with a monotonic LUT sampled on the main thread (eliminates audio-thread
+    /// `IEditController` races; UI editor still uses `EditorLink::to_plain`/`to_normalized`).
+    Plain(Box<[f64; LUT_STEPS + 1]>),
     /// Linear over the info range (the controller gave no usable plain range).
     Linear,
+}
+
+fn plain_lut_to_norm(lut: &[f64; LUT_STEPS + 1], plain: f64) -> f64 {
+    if plain <= lut[0] {
+        return 0.0;
+    }
+    if plain >= lut[LUT_STEPS] {
+        return 1.0;
+    }
+    // Binary search for the bracketing segment.
+    let mut lo = 0usize;
+    let mut hi = LUT_STEPS;
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if lut[mid] <= plain {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let a = lut[lo];
+    let b = lut[hi];
+    let frac = if (b - a).abs() > 1e-12 { ((plain - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+    ((lo as f64 + frac) / LUT_STEPS as f64).clamp(0.0, 1.0)
+}
+
+fn classify_plain_mapping(inst: &Instance, id: u32, lo: f64, hi: f64) -> Mapping {
+    let span = hi - lo;
+    if span <= 0.0 {
+        return Mapping::Linear;
+    }
+    let checks = [0.125, 0.25, 0.5, 0.75, 0.875];
+    let mut sampled = [0.0f64; 5];
+    for (k, &t) in checks.iter().enumerate() {
+        let Some(v) = inst.to_plain(id, t).filter(|v| v.is_finite()) else {
+            return Mapping::Linear;
+        };
+        sampled[k] = v;
+    }
+    // Fast exact check: pure linear curve.
+    let is_linear = checks.iter().zip(&sampled).all(|(&t, &v)| (v - (lo + t * span)).abs() <= 1e-5 * span.max(1.0));
+    if is_linear {
+        return Mapping::PlainLinear;
+    }
+    // Fast exact check: pure exponential/logarithmic curve `lo * (hi / lo)^t`.
+    if lo > 0.0 && hi > lo {
+        let ratio = hi / lo;
+        let is_log = checks.iter().zip(&sampled).all(|(&t, &v)| {
+            let expected = lo * ratio.powf(t);
+            (v - expected).abs() <= 1e-5 * expected.max(1.0)
+        });
+        if is_log {
+            return Mapping::Log { min: lo, ratio };
+        }
+    }
+    let mut lut = Box::new([0.0f64; LUT_STEPS + 1]);
+    for (k, slot) in lut.iter_mut().enumerate() {
+        let t = k as f64 / LUT_STEPS as f64;
+        match inst.to_plain(id, t) {
+            Some(v) if v.is_finite() => *slot = v,
+            _ => return Mapping::Linear,
+        }
+    }
+    if lut.windows(2).all(|w| w[1] >= w[0]) { Mapping::Plain(lut) } else { Mapping::Linear }
 }
 
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
@@ -42,14 +115,15 @@ pub struct Vst3Plugin {
     unsynced: Arc<[AtomicU64]>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
-    /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
-    midi_map: Vec<Option<u32>>,
+    /// The parameter each MIDI controller drives per MIDI channel 0..16 (`Instance::midi_mapping`).
+    midi_map: Vec<Vec<Option<u32>>>,
     /// Controller points for the next block: (time, param id, normalized value). Bounded.
     controls: Vec<(u32, u32, f64)>,
     inputs: BusBuffers,
     outputs: BusBuffers,
     has_input: bool,
     has_output: bool,
+    sidechain_bus: Option<usize>,
     event_input: bool,
     held: [bool; 128],
     channels: usize,
@@ -77,7 +151,7 @@ impl Vst3Plugin {
                             if (lo as f32 - p.min).abs() <= 1e-6 * p.min.abs().max(1.0)
                                 && (hi as f32 - p.max).abs() <= 1e-6 * p.max.abs().max(1.0) =>
                         {
-                            Mapping::Plain
+                            classify_plain_mapping(&inst, id, lo, hi)
                         }
                         _ => Mapping::Linear,
                     }
@@ -96,6 +170,7 @@ impl Vst3Plugin {
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
             has_output: false,
+            sidechain_bus: None,
             event_input: false,
             held: [false; 128],
             channels: 2,
@@ -123,22 +198,25 @@ impl Vst3Plugin {
         let id = *self.ids.get(i)?;
         let v = match self.maps.get(i)? {
             Mapping::Stepped(steps) => (n * steps).round(),
-            Mapping::Plain => self.inst.to_plain(id, n)?,
-            Mapping::Linear => f64::from(pi.min) + n * f64::from(pi.max - pi.min),
+            Mapping::Log { min, ratio } => min * ratio.powf(n.clamp(0.0, 1.0)),
+            Mapping::Plain(_) => self.inst.to_plain(id, n)?,
+            Mapping::PlainLinear | Mapping::Linear => f64::from(pi.min) + n * f64::from(pi.max - pi.min),
         };
         v.is_finite().then_some(v as f32)
     }
 
+    /// Audio-thread safe: uses the pre-sampled monotonic LUT instead of calling `IEditController`.
     fn normalized_from_plain(&self, i: usize, v: f32) -> Option<f64> {
         let pi = self.info.params.get(i)?;
-        let id = *self.ids.get(i)?;
         let span = f64::from(pi.max - pi.min);
         let linear = if span > 0.0 { (f64::from(v) - f64::from(pi.min)) / span } else { 0.0 };
         let n = match self.maps.get(i)? {
             Mapping::Stepped(steps) if *steps > 0.0 => f64::from(v) / steps,
             Mapping::Stepped(_) => 0.0,
-            Mapping::Plain => self.inst.to_normalized(id, f64::from(v)).unwrap_or(linear),
-            Mapping::Linear => linear,
+            Mapping::Log { min, ratio } if *min > 0.0 && *ratio > 1.0 => (f64::from(v).max(*min) / min).ln() / ratio.ln(),
+            Mapping::Log { .. } => linear,
+            Mapping::Plain(lut) => plain_lut_to_norm(lut, f64::from(v)),
+            Mapping::PlainLinear | Mapping::Linear => linear,
         };
         n.is_finite().then(|| n.clamp(0.0, 1.0))
     }
@@ -233,12 +311,13 @@ impl Plugin for Vst3Plugin {
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
         self.max_block = 0;
-        match self.inst.configure(sr, mb, self.channels == 1) {
+        match self.inst.configure(sr, mb, self.channels) {
             Ok(layout) => {
-                self.inputs = BusBuffers::new(&layout.inputs, mb);
-                self.outputs = BusBuffers::new(&layout.outputs, mb);
+                self.inputs = BusBuffers::new_with_precision(&layout.inputs, mb, layout.use_f64);
+                self.outputs = BusBuffers::new_with_precision(&layout.outputs, mb, layout.use_f64);
                 self.has_input = layout.inputs.first().is_some_and(|&c| c > 0);
                 self.has_output = layout.outputs.first().is_some_and(|&c| c > 0);
+                self.sidechain_bus = layout.sidechain_bus;
                 self.event_input = layout.event_input;
                 self.max_block = mb;
                 self.latency = self.inst.latency() as usize;
@@ -298,6 +377,10 @@ impl Plugin for Vst3Plugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.process_with_sidechain(io, None, frames);
+    }
+
+    fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], sidechain: Option<&[Vec<f32>]>, frames: usize) {
         if !self.inst.is_active() || self.max_block == 0 {
             return;
         }
@@ -325,6 +408,20 @@ impl Plugin for Vst3Plugin {
             // Feed the main input bus (mono sources fill every bus channel).
             if self.has_input {
                 feed_input(&mut self.inputs, 0, io, ch, (start, n));
+            }
+            // Feed auxiliary sidechain bus if active (or silence it cleanly when none provided).
+            if let Some(sc_bus) = self.sidechain_bus {
+                if let Some(sc) = sidechain
+                    && !sc.is_empty()
+                {
+                    feed_input(&mut self.inputs, sc_bus, sc, sc.len(), (start, n));
+                } else {
+                    for c in 0..self.inputs.channels(sc_bus) {
+                        if let Some(dst) = self.inputs.channel_mut(sc_bus, c).and_then(|d| d.get_mut(..n)) {
+                            dst.fill(0.0);
+                        }
+                    }
+                }
             }
             let k = self.notes.iter().position(|e| e.time() >= end).unwrap_or(self.notes.len());
             let offset = u32::try_from(start).unwrap_or(u32::MAX);
@@ -391,6 +488,7 @@ impl Plugin for Vst3Plugin {
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
+        let chan = usize::from(msg[0] & 0x0F);
         let [_, d1, d2] = msg.map(|b| b & 0x7F);
         let (ctrl, value) = match msg[0] & 0xF0 {
             0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
@@ -402,7 +500,12 @@ impl Plugin for Vst3Plugin {
             }
             _ => return,
         };
-        if let Some(&Some(id)) = self.midi_map.get(ctrl)
+        let mapped = self
+            .midi_map
+            .get(chan)
+            .and_then(|ch_map| ch_map.get(ctrl).copied().flatten())
+            .or_else(|| self.midi_map.first().and_then(|ch_map| ch_map.get(ctrl).copied().flatten()));
+        if let Some(id) = mapped
             && self.controls.len() < self.controls.capacity()
         {
             self.controls.push((time, id, value));
@@ -484,8 +587,9 @@ impl Vst3Editor {
         let id = *self.ids.get(i)?;
         let v = match self.maps.get(i)? {
             Mapping::Stepped(steps) => (n * steps).round(),
-            Mapping::Plain => self.link.to_plain(id, n)?,
-            Mapping::Linear => f64::from(pi.min) + n * f64::from(pi.max - pi.min),
+            Mapping::Log { min, ratio } => min * ratio.powf(n.clamp(0.0, 1.0)),
+            Mapping::Plain(_) => self.link.to_plain(id, n)?,
+            Mapping::PlainLinear | Mapping::Linear => f64::from(pi.min) + n * f64::from(pi.max - pi.min),
         };
         v.is_finite().then(|| pi.clamp(v as f32))
     }
@@ -498,8 +602,10 @@ impl Vst3Editor {
         let n = match self.maps.get(i)? {
             Mapping::Stepped(steps) if *steps > 0.0 => f64::from(v) / steps,
             Mapping::Stepped(_) => 0.0,
-            Mapping::Plain => self.link.to_normalized(id, f64::from(v)).unwrap_or(linear),
-            Mapping::Linear => linear,
+            Mapping::Log { min, ratio } if *min > 0.0 && *ratio > 1.0 => (f64::from(v).max(*min) / min).ln() / ratio.ln(),
+            Mapping::Log { .. } => linear,
+            Mapping::Plain(_) => self.link.to_normalized(id, f64::from(v)).unwrap_or(linear),
+            Mapping::PlainLinear | Mapping::Linear => linear,
         };
         n.is_finite().then(|| n.clamp(0.0, 1.0))
     }
@@ -532,6 +638,10 @@ impl PluginEditor for Vst3Editor {
         out
     }
 
+    fn state_changed(&mut self) -> bool {
+        self.host.dirty.swap(false, Ordering::Relaxed)
+    }
+
     fn set_param(&mut self, id: &str, value: f32) {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {
@@ -544,7 +654,7 @@ impl PluginEditor for Vst3Editor {
         let pi = self.info.params.get(i)?;
         // A plugin whose plain mapping is the identity (JUCE, the SDK's default `Parameter`) leaves
         // a 0..1 range with the units of its real one: only its own text says what the value is.
-        if !matches!(self.maps.get(i)?, Mapping::Plain) || pi.min != 0.0 || pi.max != 1.0 {
+        if !matches!(self.maps.get(i)?, Mapping::Plain(_) | Mapping::PlainLinear) || pi.min != 0.0 || pi.max != 1.0 {
             return None;
         }
         let text = self.link.value_text(*self.ids.get(i)?, self.normalized(i, value)?)?;

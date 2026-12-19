@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 pub(crate) fn plugin_default_width(id: &str) -> f32 {
     match id {
-        "eq_7band" => 620.0,
+        "eq_7band" | "channel_strip" => 640.0,
         "eq_1band" | "spectral_sculptor" => 480.0,
-        "lkfs_meter" => 360.0,
-        _ => 380.0,
+        "lkfs_meter" => 380.0,
+        _ => 400.0,
     }
 }
 
@@ -63,12 +63,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                 });
-                if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
+                let is_third = soundcraft_mix::is_third_party(&ins.plugin);
+                if instrument && is_third {
                     ui.label(
                         egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
                             .color(Tokens::current().text_dim),
                     );
-                    return;
+                    if app.player.as_ref().is_some_and(|p| p.has_editor(tid, slot)) {
+                        return;
+                    }
                 }
                 if instrument && ins.plugin == crate::sampler_window::SAMPLER {
                     crate::sampler_window::sample_strip(app, ui, tid, &ins);
@@ -76,17 +79,28 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
 
                 let mut params = ins.params.clone();
-                let gr = app.meters.get(&tid).map_or(0.0, |m| m.gr);
+                let gr = app.meters.get(&tid).map_or(0.0, |m| if !instrument && slot < m.slot_gr.len() { m.slot_gr[slot] } else { m.gr });
+                let sr = app.engine.session().sample_rate.as_f64() as f32;
                 let salt = tid.0.wrapping_mul(31).wrapping_add(slot as u64);
-                let localize = !soundcraft_mix::is_third_party(&ins.plugin);
+                let localize = !is_third;
                 if info.id == "spectral_denoise" {
                     denoise_learn_bar(app, ui);
                 }
-                let changes = render_plugin_controls(ui, salt, info, &mut params, gr, app.is_playing(), localize);
+                let changes = render_plugin_controls(ui, salt, info, &mut params, gr, app.is_playing(), localize, sr);
                 if !changes.is_empty() {
-                    let map: serde_json::Map<String, serde_json::Value> = changes.into_iter().map(|(k, v)| (k, json!(v))).collect();
-                    let cmd = if instrument { "mix.instrument_params" } else { "mix.insert_params" };
-                    let _ = app.run(cmd, json!({"track": tid.0, "slot": slot, "params": map}));
+                    if is_third && let Some(p) = &app.player {
+                        for (k, v) in &changes {
+                            p.editor_set_param(tid, slot, k, *v);
+                        }
+                    }
+                    if instrument {
+                        for (k, v) in changes {
+                            let _ = app.run("mix.instrument_param", json!({"track": tid.0, "param": k, "value": v}));
+                        }
+                    } else {
+                        let map: serde_json::Map<String, serde_json::Value> = changes.into_iter().map(|(k, v)| (k, json!(v))).collect();
+                        let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": map}));
+                    }
                 }
             });
         if open && shown.is_some() {
@@ -97,6 +111,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Shared visual plugin controls for both Insert/Instrument windows and AudioSuite.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_plugin_controls(
     ui: &mut Ui,
     salt: u64,
@@ -105,15 +120,16 @@ pub(crate) fn render_plugin_controls(
     gr_db: f32,
     playing: bool,
     localize: bool,
+    sample_rate: f32,
 ) -> Vec<(String, f32)> {
     let mut changes = Vec::new();
     match info.id {
         "eq_7band" => {
-            eq7_editor(ui, salt, info, params, &mut changes);
+            eq7_editor(ui, salt, info, params, sample_rate, &mut changes);
             return changes;
         }
         "eq_1band" => {
-            eq1_editor(ui, salt, info, params, &mut changes);
+            eq1_editor(ui, salt, info, params, sample_rate, &mut changes);
             return changes;
         }
         "spectral_sculptor" => {
@@ -124,16 +140,28 @@ pub(crate) fn render_plugin_controls(
             lkfs_editor(ui, salt, info, params, playing, &mut changes);
             return changes;
         }
+        "channel_strip" => {
+            channel_strip_editor(ui, salt, info, params, gr_db, localize, &mut changes);
+            return changes;
+        }
         _ => {}
     }
 
-    if matches!(info.id, "compressor" | "maximizer" | "true_peak_limiter" | "expander_gate" | "de_esser" | "vox_rider" | "wave_rider" | "declick") {
+    if matches!(info.id, "compressor" | "maximizer" | "true_peak_limiter" | "expander_gate" | "de_esser" | "vox_rider" | "wave_rider") {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 dynamics_curve(ui, info.id, params);
             });
             gr_meter(ui, gr_db);
         });
+        ui.add_space(4.0);
+    } else if matches!(info.id, "declick" | "mouth_declick" | "spectral_denoise") {
+        ui.horizontal(|ui| {
+            gr_meter(ui, gr_db);
+        });
+        ui.add_space(4.0);
+    } else if info.id == "saturator" {
+        saturator_curve(ui, params);
         ui.add_space(4.0);
     }
 
@@ -225,11 +253,21 @@ fn knob(
             out = Some(info.default);
         } else if resp.dragged() {
             let dy = -resp.drag_delta().y;
-            let sens = if ui.input(|i| i.modifiers.shift) { 0.0015 } else { 0.005 };
+            let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+            let sens = if fine { 0.0012 } else { 0.005 };
             let next_norm = (norm + dy * sens).clamp(0.0, 1.0);
             let next = info.from_normalized(next_norm);
             if (next - value).abs() > 1e-6 {
                 out = Some(next);
+            }
+        } else if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                let next_norm = (norm + scroll * 0.0015).clamp(0.0, 1.0);
+                let next = info.from_normalized(next_norm);
+                if (next - value).abs() > 1e-6 {
+                    out = Some(next);
+                }
             }
         }
         let c = r.center();
@@ -249,8 +287,12 @@ fn knob(
                 .collect()
         };
         p.add(egui::Shape::line(arc_pts(start_a, start_a + sweep, 20, rad + 2.5), Stroke::new(2.0, Color32::from_rgb(52, 58, 66))));
-        if norm > 0.01 {
-            p.add(egui::Shape::line(arc_pts(start_a, angle, 20, rad + 2.5), Stroke::new(2.2, color)));
+        let bipolar = info.min < 0.0 && info.max > 0.0;
+        let origin_norm = if bipolar { info.to_normalized(0.0) } else { 0.0 };
+        let origin_a = start_a + origin_norm * sweep;
+        if (angle - origin_a).abs() > 0.02 {
+            let (a0, a1) = if angle >= origin_a { (origin_a, angle) } else { (angle, origin_a) };
+            p.add(egui::Shape::line(arc_pts(a0, a1, 20, rad + 2.5), Stroke::new(2.2, color)));
         }
         let tip = pos2(c.x + angle.cos() * (rad * 0.78), c.y + angle.sin() * (rad * 0.78));
         p.line_segment([c, tip], Stroke::new(2.0, Color32::from_rgb(230, 235, 240)));
@@ -297,22 +339,44 @@ fn draw_eq_grid(ui: &Ui, r: egui::Rect, max_db: f32) {
     }
 }
 
-fn eq1_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params: &mut BTreeMap<String, f32>, changes: &mut Vec<(String, f32)>) {
+/// Non-convex filled area between an EQ curve and the 0 dB line using a clean triangle strip.
+fn draw_eq_fill(ui: &Ui, pts: &[egui::Pos2], zero_y: f32, color: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    for (i, &pt) in pts.iter().enumerate() {
+        let base = (i * 2) as u32;
+        mesh.vertices.push(egui::epaint::Vertex { pos: pt, uv, color });
+        mesh.vertices.push(egui::epaint::Vertex { pos: pos2(pt.x, zero_y), uv, color });
+        if i + 1 < pts.len() {
+            mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+fn eq1_editor(
+    ui: &mut Ui,
+    salt: u64,
+    info: &soundcraft_dsp::PluginInfo,
+    params: &mut BTreeMap<String, f32>,
+    sample_rate: f32,
+    changes: &mut Vec<(String, f32)>,
+) {
     let t = Tokens::current();
-    let max_db = 18.0;
+    let max_db = 24.0;
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(320.0), 170.0), Sense::click_and_drag());
     draw_eq_grid(ui, r, max_db);
 
     let n = 180;
     let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
     let plist: Vec<(&str, f32)> = params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let resp_db = soundcraft_dsp::eq1_response(&plist, &freqs, 48_000.0);
+    let resp_db = soundcraft_dsp::eq1_response(&plist, &freqs, sample_rate);
     let pts: Vec<egui::Pos2> = resp_db.iter().enumerate().map(|(i, &db)| pos2(eq_freq_to_x(r, freqs[i]), eq_db_to_y(r, db, max_db))).collect();
     let zero_y = eq_db_to_y(r, 0.0, max_db);
-    let mut fill = pts.clone();
-    fill.push(pos2(r.max.x, zero_y));
-    fill.push(pos2(r.min.x, zero_y));
-    ui.painter().add(egui::Shape::convex_polygon(fill, Color32::from_rgba_unmultiplied(80, 155, 245, 40), Stroke::NONE));
+    draw_eq_fill(ui, &pts, zero_y, Color32::from_rgba_unmultiplied(80, 155, 245, 42));
     ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(110, 185, 255))));
 
     let freq = param_val(params, info, "freq");
@@ -369,9 +433,16 @@ fn eq1_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params:
     });
 }
 
-fn eq7_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params: &mut BTreeMap<String, f32>, changes: &mut Vec<(String, f32)>) {
+fn eq7_editor(
+    ui: &mut Ui,
+    salt: u64,
+    info: &soundcraft_dsp::PluginInfo,
+    params: &mut BTreeMap<String, f32>,
+    sample_rate: f32,
+    changes: &mut Vec<(String, f32)>,
+) {
     let t = Tokens::current();
-    let max_db = 18.0;
+    let max_db = 24.0;
     let bands: [(&str, &str, &str, Option<&str>, Color32); 7] = [
         ("HPF", "hpf_freq", "hpf_on", None, Color32::from_rgb(155, 165, 180)),
         ("LF", "low_shelf_freq", "low_shelf_gain", Some("low_shelf_q"), Color32::from_rgb(225, 85, 95)),
@@ -388,13 +459,10 @@ fn eq7_editor(ui: &mut Ui, salt: u64, info: &soundcraft_dsp::PluginInfo, params:
     let n = 220;
     let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
     let plist: Vec<(&str, f32)> = params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let resp_db = soundcraft_dsp::eq7_response(&plist, &freqs, 48_000.0);
+    let resp_db = soundcraft_dsp::eq7_response(&plist, &freqs, sample_rate);
     let pts: Vec<egui::Pos2> = resp_db.iter().enumerate().map(|(i, &db)| pos2(eq_freq_to_x(r, freqs[i]), eq_db_to_y(r, db, max_db))).collect();
     let zero_y = eq_db_to_y(r, 0.0, max_db);
-    let mut fill = pts.clone();
-    fill.push(pos2(r.max.x, zero_y));
-    fill.push(pos2(r.min.x, zero_y));
-    ui.painter().add(egui::Shape::convex_polygon(fill, Color32::from_rgba_unmultiplied(120, 170, 220, 32), Stroke::NONE));
+    draw_eq_fill(ui, &pts, zero_y, Color32::from_rgba_unmultiplied(120, 170, 220, 36));
     ui.painter().add(egui::Shape::line(pts, Stroke::new(2.2, Color32::from_rgb(225, 235, 245))));
 
     let drag_key = egui::Id::unique(("eq7_drag_band", salt));
@@ -608,7 +676,7 @@ fn lkfs_editor(
     if playing {
         ui.ctx().request_repaint();
     }
-    let [m, s_lufs, i_lufs, tp, max_m] = soundcraft_dsp::live_lkfs();
+    let [m, s_lufs, i_lufs, tp, max_m, lra, max_s] = soundcraft_dsp::live_lkfs_ext();
     let target_idx = param_val(params, info, "target").round() as usize;
     let target_val = [-24.0f32, -23.0, -16.0, -14.0, -12.0].get(target_idx).copied().unwrap_or(-24.0);
     let fmt = |v: f32| if v <= -120.0 { "-inf".to_string() } else { format!("{v:>6.1}") };
@@ -628,7 +696,10 @@ fn lkfs_editor(
             }
         }
         if ui.button("Reset").clicked() {
+            // Send 1.0 (not overwritten by 0.0 in the same map) so LkfsMeter::set_param resets!
             push_change(params, changes, "reset", 1.0);
+        } else if param_val(params, info, "reset") >= 0.5 {
+            // Re-arm the momentary toggle on the next frame so subsequent clicks fire again.
             push_change(params, changes, "reset", 0.0);
         }
     });
@@ -651,8 +722,14 @@ fn lkfs_editor(
         ui.label("Integrated (Gated)");
         ui.label(egui::RichText::new(format!("{} LKFS", fmt(i_lufs))).font(mono(18.0)).color(i_col));
         ui.end_row();
+        ui.label("Loudness Range (LRA)");
+        ui.label(egui::RichText::new(format!("{lra:>6.1} LU")).font(mono(14.0)).color(Color32::from_rgb(175, 205, 235)));
+        ui.end_row();
         ui.label("Max Momentary");
         ui.label(egui::RichText::new(format!("{} LKFS", fmt(max_m))).font(mono(14.0)).color(Color32::from_gray(190)));
+        ui.end_row();
+        ui.label("Max Short-Term");
+        ui.label(egui::RichText::new(format!("{} LKFS", fmt(max_s))).font(mono(14.0)).color(Color32::from_gray(190)));
         ui.end_row();
         ui.label("True Peak (4x)");
         ui.label(egui::RichText::new(format!("{} dBTP", fmt(tp))).font(mono(16.0)).color(tp_col));
@@ -772,25 +849,42 @@ fn dynamics_curve(ui: &mut Ui, id: &str, params: &BTreeMap<String, f32>) {
     }
     ui.painter().line_segment([to_xy(-60.0, -60.0), to_xy(0.0, 0.0)], Stroke::new(1.0, Color32::from_gray(48)));
     let get = |k: &str, def: f32| params.get(k).copied().unwrap_or(def);
-    let thresh = get("threshold", if id == "maximizer" || id == "true_peak_limiter" { get("ceiling", -1.0) } else { -20.0 });
-    let ratio = if id == "maximizer" || id == "true_peak_limiter" { 100.0 } else { get("ratio", 4.0).max(1.0) };
+    let thresh = match id {
+        "maximizer" => get("threshold", 0.0),
+        "true_peak_limiter" => (get("ceiling", -1.0) - get("drive", 0.0)).clamp(-60.0, 0.0),
+        "vox_rider" | "wave_rider" => get("target", -18.0),
+        _ => get("threshold", -20.0),
+    };
+    let ratio = if matches!(id, "maximizer" | "true_peak_limiter") { 100.0 } else { get("ratio", 4.0).max(1.0) };
     let knee = get("knee", 6.0).max(0.0);
     let makeup = get("makeup", 0.0);
-    let range_db = get("range", -40.0);
+    let range_db = get("range", 40.0).abs();
+    let ceiling = get("ceiling", -1.0);
+    let floor_db = get("floor", -48.0);
     let mut pts = Vec::with_capacity(61);
     for i in 0..=60 {
         let x_db = -60.0 + i as f32;
         let out_db = match id {
             "expander_gate" | "gate" => {
                 if x_db < thresh {
-                    (x_db - (thresh - x_db) * (ratio - 1.0)).max(x_db + range_db).max(-60.0)
+                    (x_db - (thresh - x_db) * (ratio - 1.0)).max(x_db - range_db).max(-60.0)
                 } else {
                     x_db
                 }
             }
             "de_esser" | "deesser" => {
                 if x_db > thresh {
-                    thresh + (x_db - thresh) / ratio
+                    x_db - (x_db - thresh).min(range_db)
+                } else {
+                    x_db
+                }
+            }
+            "maximizer" => (x_db - thresh).min(ceiling).clamp(-60.0, 0.0),
+            "true_peak_limiter" => (x_db + get("drive", 0.0)).min(ceiling).clamp(-60.0, 0.0),
+            "vox_rider" | "wave_rider" => {
+                if x_db > floor_db {
+                    let g = (thresh - x_db).clamp(-range_db, range_db);
+                    (x_db + g + get("output", 0.0)).clamp(-60.0, 0.0)
                 } else {
                     x_db
                 }
@@ -816,6 +910,93 @@ fn dynamics_curve(ui: &mut Ui, id: &str, params: &BTreeMap<String, f32>) {
     ui.painter().line_segment([pos2(tx, inner.min.y), pos2(tx, inner.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 190, 90, 120)));
 }
 
+/// Interactive waveshaper transfer curve visualizer for the 4× oversampled `Saturator`.
+fn saturator_curve(ui: &mut Ui, params: &BTreeMap<String, f32>) {
+    let t = Tokens::current();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(260.0), 100.0), Sense::hover());
+    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(14, 18, 22));
+    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let inner = r.shrink(6.0);
+    let c = inner.center();
+    ui.painter().line_segment([pos2(inner.min.x, c.y), pos2(inner.max.x, c.y)], Stroke::new(1.0, Color32::from_gray(34)));
+    ui.painter().line_segment([pos2(c.x, inner.min.y), pos2(c.x, inner.max.y)], Stroke::new(1.0, Color32::from_gray(34)));
+    ui.painter().line_segment([pos2(inner.min.x, inner.max.y), pos2(inner.max.x, inner.min.y)], Stroke::new(1.0, Color32::from_gray(46)));
+
+    let drive_db = params.get("drive").copied().unwrap_or(6.0);
+    let g = soundcraft_dsp::db_to_gain(drive_db);
+    let b = params.get("bias").copied().unwrap_or(0.0) / 100.0 * 0.5;
+    let model = params.get("model").copied().unwrap_or(0.0).round() as usize;
+    let shape = |u: f32| match model {
+        0 => u.tanh(),
+        1 => {
+            if u >= 0.0 {
+                (u * 1.15).tanh()
+            } else {
+                u / (1.0 - 0.75 * u)
+            }
+        }
+        2 => std::f32::consts::FRAC_2_PI * (std::f32::consts::FRAC_PI_2 * u).atan(),
+        3 => u.clamp(-1.0, 1.0),
+        _ => (u * std::f32::consts::FRAC_PI_2).sin(),
+    };
+    let tb = shape(b);
+    let norm = if model == 4 { 1.0 } else { 1.0 / (shape(g + b) - tb).abs().max(0.1) };
+    let pts: Vec<egui::Pos2> = (0..=80)
+        .map(|i| {
+            let x = -1.0 + 2.0 * (i as f32 / 80.0);
+            let y = ((shape(g * x + b) - tb) * norm).clamp(-1.0, 1.0);
+            pos2(inner.min.x + (x + 1.0) * 0.5 * inner.width(), inner.max.y - (y + 1.0) * 0.5 * inner.height())
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(240, 145, 75))));
+}
+
+/// Sectioned 3-module Channel Strip layout (Input/Output + Gate | Compressor | EQ + GR).
+fn channel_strip_editor(
+    ui: &mut Ui,
+    salt: u64,
+    info: &soundcraft_dsp::PluginInfo,
+    params: &mut BTreeMap<String, f32>,
+    gr_db: f32,
+    localize: bool,
+    changes: &mut Vec<(String, f32)>,
+) {
+    let t = Tokens::current();
+    let sections: [(&str, Color32, &[&str]); 4] = [
+        ("I/O", t.accent, &["input_gain", "output_gain"]),
+        ("GATE", Color32::from_rgb(235, 150, 70), &["gate_on", "gate_threshold", "gate_range", "gate_release"]),
+        ("COMPRESSOR", Color32::from_rgb(90, 180, 240), &["comp_on", "comp_threshold", "comp_ratio", "comp_attack", "comp_release", "comp_makeup"]),
+        ("EQ", Color32::from_rgb(100, 205, 145), &["eq_on", "hpf_freq", "lf_freq", "lf_gain", "mf_freq", "mf_gain", "mf_q", "hf_freq", "hf_gain"]),
+    ];
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            for (title, col, ids) in sections {
+                ui.group(|ui| {
+                    ui.label(egui::RichText::new(title).font(mono(10.0)).color(col));
+                    ui.horizontal_wrapped(|ui| {
+                        for &pid in ids {
+                            let Some(p) = find_param(info, pid) else { continue };
+                            let v = param_val(params, info, pid);
+                            let label = if localize { crate::localization::text(p.name) } else { p.name };
+                            if p.unit == soundcraft_dsp::Unit::Toggle {
+                                let mut on = v >= 0.5;
+                                crate::widgets::checkbox(ui, &mut on, label);
+                                let next = if on { 1.0 } else { 0.0 };
+                                if (next - v).abs() > 1e-6 {
+                                    push_change(params, changes, pid, next);
+                                }
+                            } else if let Some(next) = knob(ui, ("cs", salt, pid), label, p, v, col, 30.0) {
+                                push_change(params, changes, pid, next);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        gr_meter(ui, gr_db);
+    });
+}
+
 /// Noise profile graph + "Learn Noise Profile" button for `spectral_denoise`.
 pub(crate) fn denoise_learn_bar(app: &mut SoundApp, ui: &mut Ui) {
     let profile = soundcraft_dsp::noise_profile_snapshot();
@@ -832,10 +1013,11 @@ pub(crate) fn denoise_learn_bar(app: &mut SoundApp, ui: &mut Ui) {
         );
     } else {
         let bins = profile.len().max(2);
+        let nyquist = (app.engine.session().sample_rate.as_f64() as f32 * 0.5).max(1000.0);
         let pts: Vec<egui::Pos2> = (0..128)
             .map(|i| {
                 let frac = i as f32 / 127.0;
-                let k = ((20.0 * 1000.0f32.powf(frac) / 24_000.0) * (bins - 1) as f32).round() as usize;
+                let k = ((20.0 * 1000.0f32.powf(frac) / nyquist) * (bins - 1) as f32).round() as usize;
                 let mag = profile.get(k.min(bins - 1)).copied().unwrap_or(0.0);
                 let db = (20.0 * (mag / 512.0).max(1e-6).log10()).clamp(-96.0, 0.0);
                 let x = r.min.x + frac * r.width();

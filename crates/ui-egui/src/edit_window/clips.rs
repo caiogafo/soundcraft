@@ -357,28 +357,91 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { app, painter, s, track, tl, .. } = *cl;
     let ClipGeom { body_r, vis, x0, x1, body, dim, fade_in, fade_out, prev, .. } = *g;
-    let fade_col = Color32::from_rgba_unmultiplied(255, 255, 255, 90);
+    let accent = Tokens::current().accent;
+    let hover = painter.ctx().input(|i| i.pointer.hover_pos());
     for (side, fade) in [(true, fade_in), (false, fade_out)] {
         if fade.len <= 0 {
+            if !dim
+                && AutoParam::parse(&track.view).is_none()
+                && matches!(s.edit.tool, Tool::Smart | Tool::Grabber | Tool::Trim)
+                && let Some(hp) = hover
+                && vis.contains(hp)
+                && hp.y < body_r.min.y + body_r.height() * 0.28
+            {
+                let near = if side { (hp.x - x0) >= 0.0 && (hp.x - x0) < 14.0 } else { (x1 - hp.x) >= 0.0 && (x1 - hp.x) < 14.0 };
+                if near {
+                    let cx = if side { x0 + 4.0 } else { x1 - 4.0 };
+                    let hr = Rect::from_center_size(pos2(cx, body_r.min.y + 4.5), vec2(6.0, 6.0));
+                    painter.with_clip_rect(vis).rect_filled(hr, 1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+                }
+            }
             continue;
         }
+        let is_selected = !dim && app.ui.selected_fade == Some((clip.id, side));
         let (a, b) =
             if side { (x0, x_of(s, tl, clip.start.saturating_add(fade.len))) } else { (x_of(s, tl, clip.end().saturating_sub(fade.len)), x1) };
+        let fade_box = Rect::from_min_max(pos2(a, body_r.min.y), pos2(b, body_r.max.y));
+        if is_selected {
+            painter.with_clip_rect(vis).rect(
+                fade_box,
+                0.0,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52),
+                Stroke::new(1.5, accent),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.with_clip_rect(vis).rect_filled(fade_box, 0.0, Color32::from_black_alpha(18));
+        }
         let pts = fade_curve_points(fade, side, a, b, body_r, painter.ctx().pixels_per_point());
-        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
+        let curve_col = if is_selected { accent } else { Color32::from_rgb(18, 20, 24) };
+        let stroke = Stroke::new(if is_selected { 2.2 } else { 1.5 }, curve_col);
+        painter.with_clip_rect(vis).add(Shape::line(pts, stroke));
+        // Pro Tools-style vertical fade boundary line separating the fade box from the clip body.
+        let head_x = if side { b } else { a };
+        if !is_selected && vis.contains(pos2(head_x, body_r.center().y)) {
+            painter.with_clip_rect(vis).line_segment(
+                [pos2(head_x, body_r.min.y), pos2(head_x, body_r.max.y)],
+                Stroke::new(1.1, Color32::from_rgba_unmultiplied(15, 16, 20, 185)),
+            );
+        }
+        // Visible top fade-length handle at the unity-gain end of the fade.
+        let head_pt = pos2(head_x, body_r.min.y + 4.5);
+        let head_active = matches!(app.gesture, Some(Gesture::Fade { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
+        let head_hovered = hover.is_some_and(|p| (p.x - head_x).abs() <= 8.0 && (p.y - body_r.min.y).abs() <= 9.0);
+        if !dim && AutoParam::parse(&track.view).is_none() && vis.contains(pos2(head_x, body_r.min.y + 1.0)) {
+            let hcol = if is_selected || head_active || head_hovered { accent } else { Color32::from_rgba_unmultiplied(245, 245, 250, 190) };
+            let hr = Rect::from_center_size(head_pt, vec2(6.0, 6.0));
+            painter.with_clip_rect(vis).rect(hr, 1.0, hcol, Stroke::new(1.0, Color32::from_rgb(18, 20, 24)), egui::StrokeKind::Outside);
+        }
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
-        let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
-            let col = Color32::from_rgba_unmultiplied(255, 255, 255, if active || hovered { 230 } else { 200 });
-            painter.with_clip_rect(vis).circle(midpoint, 3.5, body, Stroke::new(1.0, col));
+        let hovered = hover.is_some_and(|p| near_fade_midpoint(p, midpoint));
+        if !dim
+            && matches!(s.edit.tool, Tool::Smart | Tool::Grabber)
+            && AutoParam::parse(&track.view).is_none()
+            && b - a >= 32.0
+            && vis.contains(midpoint)
+        {
+            let col = if is_selected {
+                accent
+            } else if active || hovered {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(20, 22, 26)
+            };
+            painter.with_clip_rect(vis).circle(midpoint, if is_selected || active || hovered { 4.2 } else { 3.5 }, body, Stroke::new(1.4, col));
         }
     }
-    // The fade-out of the clip this one crossfades with, drawn over the overlap.
+    // The fade-out of the clip this one crossfades with, drawn over the overlap as a crisp X crossfade box.
     if let Some(c) = prev.filter(|c| c.fade_out.len > 0) {
         let (a, b) = (x_of(s, tl, c.end().saturating_sub(c.fade_out.len)), x_of(s, tl, c.end()));
         let pts = fade_curve_points(c.fade_out, false, a, b, body_r, painter.ctx().pixels_per_point());
-        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
+        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgb(18, 20, 24))));
+        if vis.contains(pos2(b, body_r.center().y)) {
+            painter
+                .with_clip_rect(vis)
+                .line_segment([pos2(b, body_r.min.y), pos2(b, body_r.max.y)], Stroke::new(1.1, Color32::from_rgba_unmultiplied(15, 16, 20, 185)));
+        }
     }
 }
 
@@ -464,9 +527,15 @@ pub(super) fn clip_rect(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Rect 
 
 /// The pills of `clip` (name, marks). Drawn right after the clip itself, so clips and overlays drawn later cover them.
 pub(crate) fn draw_clip_labels(painter: &egui::Painter, s: &Session, tl: Rect, lane: Rect, clip: &Clip) {
-    let r = clip_rect(s, tl, lane, clip);
+    let mut r = clip_rect(s, tl, lane, clip);
     if r.max.x < lane.min.x || r.min.x > lane.max.x {
         return;
+    }
+    if clip.fade_in.len > 0 {
+        let fade_end_x = x_of(s, tl, clip.start.saturating_add(clip.fade_in.len.min(clip.length)));
+        if r.max.x - fade_end_x >= PILL_MIN_WIDTH + 2.0 * PILL_INSET {
+            r.min.x = fade_end_x;
+        }
     }
     let show_name = clip_name_shown(s, lane);
     let marks = clip_marks(clip, s.edit.flag("view.clip.rating"));

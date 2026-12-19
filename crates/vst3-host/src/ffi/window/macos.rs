@@ -34,7 +34,7 @@ impl HostWindow {
         // Plugin editors are transient windows. In particular they must not be
         // minimizable: minimized NSWindows become persistent thumbnails in the macOS Dock,
         // which made every editor visited in a session look like another running app.
-        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable;
         // SAFETY: a freshly allocated window on the main thread; valid rect and style.
         let window =
             unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false) };
@@ -69,6 +69,8 @@ impl HostWindow {
     pub fn is_visible(&self) -> bool {
         self.get().is_some_and(|w| w.isVisible())
     }
+
+    pub fn pump(&mut self) {}
 
     pub fn close(self) {
         if let Some(w) = self.get() {

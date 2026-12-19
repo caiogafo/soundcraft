@@ -12,7 +12,7 @@ use soundcraft_model::{ChannelFormat, Route, SurroundPan, Track, TrackId, TrackK
 use soundcraft_playback::MeterSnapshot;
 
 mod output_window;
-mod plugin_menu;
+pub(crate) mod plugin_menu;
 mod routing;
 mod sends;
 mod slots;

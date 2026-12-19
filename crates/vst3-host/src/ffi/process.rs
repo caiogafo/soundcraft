@@ -1,16 +1,59 @@
 use super::{
-    AtomicI32, AtomicU32, AtomicU64, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait,
-    MAX_BUS_CHANNELS, MAX_BUSES, MAX_STATE_BYTES, Mutex, Ordering, PoisonError, c_void, sb, sv,
+    AtomicI32, AtomicU32, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait, MAX_BUS_CHANNELS,
+    MAX_BUSES, MAX_STATE_BYTES, Mutex, Ordering, PoisonError, c_void, sb, sv,
 };
 
-/// One parameter's points for one block. SoundCraft sends at most one point per block; a
-/// plugin writing output changes may add more, of which only the last is kept.
-#[derive(Default)]
+/// Most sample-accurate points buffered per parameter per block (pre-allocated).
+const MAX_QUEUE_POINTS: usize = 64;
+
+/// One parameter's sample-accurate points for one block (up to [`MAX_QUEUE_POINTS`]).
 pub(crate) struct ParamQueue {
     id: AtomicU32,
-    offset: AtomicI32,
-    value: AtomicU64,
-    points: AtomicI32,
+    points: Mutex<Vec<(i32, f64)>>,
+}
+
+impl Default for ParamQueue {
+    fn default() -> Self {
+        Self { id: AtomicU32::new(0), points: Mutex::new(Vec::with_capacity(MAX_QUEUE_POINTS)) }
+    }
+}
+
+impl ParamQueue {
+    fn with<R>(&self, f: impl FnOnce(&mut Vec<(i32, f64)>) -> R) -> Option<R> {
+        match self.points.try_lock() {
+            Ok(mut g) => Some(f(&mut g)),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(f(&mut p.into_inner())),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        self.with(Vec::clear);
+    }
+
+    pub(super) fn push(&self, offset: i32, value: f64) -> Option<i32> {
+        self.with(|v| {
+            if let Some((pos, slot)) = v.iter_mut().enumerate().find(|(_, (o, _))| *o == offset) {
+                slot.1 = value;
+                i32::try_from(pos).ok()
+            } else if v.len() < MAX_QUEUE_POINTS {
+                let pos = v.iter().position(|(o, _)| *o > offset).unwrap_or(v.len());
+                v.insert(pos, (offset, value));
+                i32::try_from(pos).ok()
+            } else if let Some(last) = v.last_mut() {
+                *last = (offset, value);
+                i32::try_from(v.len() - 1).ok()
+            } else {
+                None
+            }
+        })
+        .flatten()
+    }
+
+    pub(super) fn last_value(&self) -> Option<(u32, f64)> {
+        let id = self.id.load(Ordering::Relaxed);
+        self.with(|v| v.last().map(|&(_, val)| (id, val))).flatten()
+    }
 }
 
 impl Class for ParamQueue {
@@ -22,28 +65,27 @@ impl IParamValueQueueTrait for ParamQueue {
         self.id.load(Ordering::Relaxed)
     }
     unsafe fn getPointCount(&self) -> sb::int32 {
-        self.points.load(Ordering::Relaxed)
+        self.with(|v| i32::try_from(v.len()).unwrap_or(i32::MAX)).unwrap_or(0)
     }
     unsafe fn getPoint(&self, index: sb::int32, offset: *mut sb::int32, value: *mut sv::ParamValue) -> sb::tresult {
-        if index != 0 || self.points.load(Ordering::Relaxed) < 1 {
+        let Ok(idx) = usize::try_from(index) else { return sb::kInvalidArgument };
+        let Some((o_val, v_val)) = self.with(|v| v.get(idx).copied()).flatten() else {
             return sb::kInvalidArgument;
-        }
+        };
         // SAFETY: out-pointers from the plugin (or null, handled).
         if let (Some(o), Some(v)) = (unsafe { offset.as_mut() }, unsafe { value.as_mut() }) {
-            *o = self.offset.load(Ordering::Relaxed);
-            *v = f64::from_bits(self.value.load(Ordering::Relaxed));
+            *o = o_val;
+            *v = v_val;
             sb::kResultOk
         } else {
             sb::kInvalidArgument
         }
     }
     unsafe fn addPoint(&self, offset: sb::int32, value: sv::ParamValue, index: *mut sb::int32) -> sb::tresult {
-        self.offset.store(offset, Ordering::Relaxed);
-        self.value.store(value.to_bits(), Ordering::Relaxed);
-        self.points.store(1, Ordering::Relaxed);
+        let Some(pos) = self.push(offset, value) else { return sb::kResultFalse };
         // SAFETY: out-pointer from the plugin (or null, handled).
         if let Some(i) = unsafe { index.as_mut() } {
-            *i = 0;
+            *i = pos;
         }
         sb::kResultOk
     }
@@ -78,17 +120,25 @@ impl ParamChanges {
         }
         let q = self.queues.get(n as usize)?;
         q.id.store(id, Ordering::Relaxed);
-        q.points.store(0, Ordering::Relaxed);
+        q.clear();
         self.count.store(n + 1, Ordering::Relaxed);
         Some((n, q))
     }
 
-    /// Host side: one point for `id` at `offset` (replacing an earlier one this block).
+    /// Host side: appends a sample-accurate point for `id` at `offset`.
     pub(super) fn set(&self, id: u32, offset: i32, value: f64) {
         if let Some((_, q)) = self.queue_for(id) {
-            q.offset.store(offset, Ordering::Relaxed);
-            q.value.store(value.to_bits(), Ordering::Relaxed);
-            q.points.store(1, Ordering::Relaxed);
+            let _ = q.push(offset, value);
+        }
+    }
+
+    /// Reads the latest value written to each output parameter queue by the plugin.
+    pub(super) fn drain_last_values(&self, mut f: impl FnMut(u32, f64)) {
+        let n = self.count.load(Ordering::Relaxed).max(0) as usize;
+        for q in self.queues.iter().take(n) {
+            if let Some((id, v)) = q.last_value() {
+                f(id, v);
+            }
         }
     }
 
@@ -323,25 +373,38 @@ impl NoteEvent {
     }
 }
 
-/// Planar f32 buffers for every audio bus in one direction, with the pointer tables VST3 needs.
-/// Allocated in `new`; `process` only rewrites pointers in place (no allocation).
+/// Planar f32 (and optional f64) buffers for every audio bus in one direction, with the pointer
+/// tables VST3 needs. Allocated in `new`; `process` only rewrites pointers in place (no allocation).
 pub(crate) struct BusBuffers {
     data: Vec<Vec<Vec<f32>>>,
     ptrs: Vec<Vec<*mut f32>>,
+    data64: Vec<Vec<Vec<f64>>>,
+    ptrs64: Vec<Vec<*mut f64>>,
+    use_f64: bool,
     pub(super) bufs: Vec<sv::AudioBusBuffers>,
     pub(super) frames: usize,
 }
 
-// SAFETY: the raw pointers only ever point into `data`, which this struct owns; moving the struct
-// to another thread moves that ownership with it.
+// SAFETY: the raw pointers only ever point into `data`/`data64`, which this struct owns; moving
+// the struct to another thread moves that ownership with it.
 unsafe impl Send for BusBuffers {}
 
 impl BusBuffers {
     /// One buffer set per bus, `channels[b]` channels each (capped), `frames` long.
     pub fn new(channels: &[u32], frames: usize) -> BusBuffers {
+        Self::new_with_precision(channels, frames, false)
+    }
+
+    pub fn new_with_precision(channels: &[u32], frames: usize, use_f64: bool) -> BusBuffers {
         let data: Vec<Vec<Vec<f32>>> =
             channels.iter().take(MAX_BUSES as usize).map(|&c| (0..c.min(MAX_BUS_CHANNELS)).map(|_| vec![0.0; frames]).collect()).collect();
         let ptrs = data.iter().map(|p| vec![std::ptr::null_mut(); p.len()]).collect();
+        let data64: Vec<Vec<Vec<f64>>> = if use_f64 {
+            channels.iter().take(MAX_BUSES as usize).map(|&c| (0..c.min(MAX_BUS_CHANNELS)).map(|_| vec![0.0; frames]).collect()).collect()
+        } else {
+            Vec::new()
+        };
+        let ptrs64 = data64.iter().map(|p| vec![std::ptr::null_mut(); p.len()]).collect();
         let bufs = data
             .iter()
             .map(|_| sv::AudioBusBuffers {
@@ -350,7 +413,7 @@ impl BusBuffers {
                 __field0: sv::AudioBusBuffers__type0 { channelBuffers32: std::ptr::null_mut() },
             })
             .collect();
-        BusBuffers { data, ptrs, bufs, frames }
+        BusBuffers { data, ptrs, data64, ptrs64, use_f64, bufs, frames }
     }
 
     pub fn channels(&self, bus: usize) -> usize {
@@ -365,15 +428,54 @@ impl BusBuffers {
         self.data.get_mut(bus).and_then(|p| p.get_mut(ch)).map(Vec::as_mut_slice)
     }
 
+    /// Copies f32 input data into the f64 buffers prior to a `kSample64` process call.
+    pub(super) fn sync_f32_to_f64(&mut self, frames: usize) {
+        if !self.use_f64 {
+            return;
+        }
+        for (bus32, bus64) in self.data.iter().zip(self.data64.iter_mut()) {
+            for (c32, c64) in bus32.iter().zip(bus64.iter_mut()) {
+                for (d, &s) in c64.iter_mut().zip(c32.iter()).take(frames) {
+                    *d = f64::from(s);
+                }
+            }
+        }
+    }
+
+    /// Copies f64 output data back to the f32 buffers after a `kSample64` process call.
+    pub(super) fn sync_f64_to_f32(&mut self, frames: usize) {
+        if !self.use_f64 {
+            return;
+        }
+        for (bus64, bus32) in self.data64.iter().zip(self.data.iter_mut()) {
+            for (c64, c32) in bus64.iter().zip(bus32.iter_mut()) {
+                for (d, &s) in c32.iter_mut().zip(c64.iter()).take(frames) {
+                    *d = s as f32;
+                }
+            }
+        }
+    }
+
     /// Points the VST3 tables at the current data (no allocation).
     pub(super) fn refresh(&mut self) {
-        for ((d, p), b) in self.data.iter_mut().zip(self.ptrs.iter_mut()).zip(self.bufs.iter_mut()) {
-            for (dc, pc) in d.iter_mut().zip(p.iter_mut()) {
-                *pc = dc.as_mut_ptr();
+        if self.use_f64 {
+            for ((d, p), b) in self.data64.iter_mut().zip(self.ptrs64.iter_mut()).zip(self.bufs.iter_mut()) {
+                for (dc, pc) in d.iter_mut().zip(p.iter_mut()) {
+                    *pc = dc.as_mut_ptr();
+                }
+                b.numChannels = i32::try_from(p.len()).unwrap_or(0);
+                b.silenceFlags = 0;
+                b.__field0.channelBuffers64 = p.as_mut_ptr();
             }
-            b.numChannels = i32::try_from(p.len()).unwrap_or(0);
-            b.silenceFlags = 0;
-            b.__field0.channelBuffers32 = p.as_mut_ptr();
+        } else {
+            for ((d, p), b) in self.data.iter_mut().zip(self.ptrs.iter_mut()).zip(self.bufs.iter_mut()) {
+                for (dc, pc) in d.iter_mut().zip(p.iter_mut()) {
+                    *pc = dc.as_mut_ptr();
+                }
+                b.numChannels = i32::try_from(p.len()).unwrap_or(0);
+                b.silenceFlags = 0;
+                b.__field0.channelBuffers32 = p.as_mut_ptr();
+            }
         }
     }
 }

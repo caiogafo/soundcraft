@@ -40,7 +40,7 @@ fn install_fixture_now() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 5);
+    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 6);
 }
 
 #[test]
@@ -126,4 +126,20 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "7", "value": 0.5})).unwrap();
     let half = gain_of(e.session());
     assert!((half - reference / 3.0).abs() < 1e-5, "{half} vs {}", reference / 3.0);
+}
+
+#[test]
+fn audiosuite_runs_hosted_clap_plugin_offline() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(79), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.4; 256]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(79), 0, 0, 256));
+    e.execute("audiosuite.process", &json!({"process": gain, "params": {"7": 0.5}, "clips": [id.0]})).unwrap();
+    let c = e.session().track(t).unwrap().clips()[0].clone();
+    let audio = &e.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0];
+    assert!((audio[100] - 0.2).abs() < 1e-4, "expected 0.4 * 0.5 = 0.2, got {}", audio[100]);
 }

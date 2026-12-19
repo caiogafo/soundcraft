@@ -117,12 +117,12 @@ impl Coeffs {
     }
 }
 
-/// A biquad section with its own state (transposed direct form II).
+/// A biquad section with its own double-precision state (transposed direct form II).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Biquad {
     pub coeffs: Coeffs,
-    z1: f32,
-    z2: f32,
+    z1: f64,
+    z2: f64,
 }
 
 impl Biquad {
@@ -148,11 +148,15 @@ impl Biquad {
     #[inline]
     pub fn process_sample(&mut self, x: f32) -> f32 {
         let c = &self.coeffs;
-        let y = c.b0 * x + self.z1;
-        self.z1 = flush(c.b1 * x - c.a1 * y + self.z2);
-        self.z2 = flush(c.b2 * x - c.a2 * y);
-        if y.is_finite() {
-            y
+        let x64 = f64::from(x);
+        let y = f64::from(c.b0) * x64 + self.z1;
+        let z1 = f64::from(c.b1) * x64 - f64::from(c.a1) * y + self.z2;
+        let z2 = f64::from(c.b2) * x64 - f64::from(c.a2) * y;
+        self.z1 = if z1.is_finite() && z1.abs() > 1e-30 { z1 } else { 0.0 };
+        self.z2 = if z2.is_finite() && z2.abs() > 1e-30 { z2 } else { 0.0 };
+        let yf = y as f32;
+        if yf.is_finite() {
+            flush(yf)
         } else {
             self.reset();
             0.0
@@ -168,6 +172,113 @@ impl Biquad {
     /// Magnitude response in dB at `freq` Hz, for drawing curves.
     pub fn magnitude_db(&self, freq: f32, sample_rate: f32) -> f32 {
         self.coeffs.magnitude_db(freq, sample_rate)
+    }
+}
+
+/// Full double-precision normalized biquad coefficients for surgical high-Q / low-frequency filters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coeffs64 {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+impl Default for Coeffs64 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Coeffs64 {
+    pub const IDENTITY: Coeffs64 = Coeffs64 { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+
+    /// Designs a full `f64`-precision RBJ filter without intermediate `f32` rounding.
+    pub fn design(kind: FilterType, freq: f32, q: f32, gain_db: f32, sample_rate: f32) -> Self {
+        let sr = f64::from(sane_sr(sample_rate));
+        let f = if freq.is_finite() { f64::from(freq).clamp(1.0, sr * 0.49) } else { 1000.0 };
+        let q = if q.is_finite() { f64::from(q).clamp(0.025, 100.0) } else { std::f64::consts::FRAC_1_SQRT_2 };
+        let g = if gain_db.is_finite() { f64::from(gain_db).clamp(-48.0, 48.0) } else { 0.0 };
+        let w0 = 2.0 * PI * f / sr;
+        let (sw, cw) = w0.sin_cos();
+        let alpha = sw / (2.0 * q);
+        let a = 10f64.powf(g / 40.0);
+        let (b0, b1, b2, a0, a1, a2) = match kind {
+            FilterType::LowPass => ((1.0 - cw) / 2.0, 1.0 - cw, (1.0 - cw) / 2.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha),
+            FilterType::HighPass => ((1.0 + cw) / 2.0, -(1.0 + cw), (1.0 + cw) / 2.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha),
+            FilterType::BandPass => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cw, 1.0 - alpha),
+            FilterType::Notch => (1.0, -2.0 * cw, 1.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha),
+            FilterType::AllPass => (1.0 - alpha, -2.0 * cw, 1.0 + alpha, 1.0 + alpha, -2.0 * cw, 1.0 - alpha),
+            FilterType::Peak => (1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a),
+            FilterType::LowShelf => {
+                let s = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) - (a - 1.0) * cw + s),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cw),
+                    a * ((a + 1.0) - (a - 1.0) * cw - s),
+                    (a + 1.0) + (a - 1.0) * cw + s,
+                    -2.0 * ((a - 1.0) + (a + 1.0) * cw),
+                    (a + 1.0) + (a - 1.0) * cw - s,
+                )
+            }
+            FilterType::HighShelf => {
+                let s = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) + (a - 1.0) * cw + s),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cw),
+                    a * ((a + 1.0) + (a - 1.0) * cw - s),
+                    (a + 1.0) - (a - 1.0) * cw + s,
+                    2.0 * ((a - 1.0) - (a + 1.0) * cw),
+                    (a + 1.0) - (a - 1.0) * cw - s,
+                )
+            }
+            FilterType::LowPass1 | FilterType::HighPass1 => {
+                let k = (w0 / 2.0).tan();
+                let norm = 1.0 / (1.0 + k);
+                let a1 = (k - 1.0) * norm;
+                return if kind == FilterType::LowPass1 {
+                    Coeffs64 { b0: k * norm, b1: k * norm, b2: 0.0, a1, a2: 0.0 }
+                } else {
+                    Coeffs64 { b0: norm, b1: -norm, b2: 0.0, a1, a2: 0.0 }
+                };
+            }
+        };
+        let c = Coeffs64 { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+        if [c.b0, c.b1, c.b2, c.a1, c.a2].iter().all(|v| v.is_finite()) { c } else { Coeffs64::IDENTITY }
+    }
+}
+
+/// Full double-precision TDF-II biquad (ideal for narrow notches / Q up to 40+ at sub-bass).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Biquad64 {
+    pub coeffs: Coeffs64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad64 {
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let c = &self.coeffs;
+        let x64 = if x.is_finite() { f64::from(x) } else { 0.0 };
+        let y = c.b0 * x64 + self.z1;
+        let z1 = c.b1 * x64 - c.a1 * y + self.z2;
+        let z2 = c.b2 * x64 - c.a2 * y;
+        self.z1 = if z1.is_finite() && z1.abs() > 1e-30 { z1 } else { 0.0 };
+        self.z2 = if z2.is_finite() && z2.abs() > 1e-30 { z2 } else { 0.0 };
+        let yf = y as f32;
+        if yf.is_finite() {
+            flush(yf)
+        } else {
+            self.reset();
+            0.0
+        }
     }
 }
 

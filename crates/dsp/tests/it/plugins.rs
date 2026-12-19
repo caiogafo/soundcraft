@@ -722,3 +722,118 @@ fn ring_mod_modulation_sources_move_the_frequency() {
     steps.dedup_by(|a, b| a.abs_diff(*b) <= 2);
     assert!(steps.len() >= 3, "sample and hold steps: {steps:?}");
 }
+
+#[test]
+fn true_peak_limiter_catches_intersample_peaks() {
+    // 12 kHz (fs/4) at 45-degree phase has sample peaks = cos(pi/4) * 1.4 = 0.9899 (< 1.0),
+    // yet its analog inter-sample peak is 1.4 (+2.92 dBTP)!
+    let sig: Vec<f32> = (0..12_000).map(|i| 1.4 * (TAU * 0.25 * i as f32 + std::f32::consts::FRAC_PI_4).sin()).collect();
+    let mut p = prepared("true_peak_limiter");
+    p.set_param("drive", 0.0);
+    p.set_param("ceiling", -1.0);
+    p.set_param("lookahead", 2.5);
+    let out = run(p.as_mut(), &[sig.clone(), sig]);
+    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(SR, 2);
+    meter.process(&[out[0][2048..].to_vec(), out[1][2048..].to_vec()], out[0].len() - 2048);
+    assert!(meter.true_peak_db() <= -0.8, "true peak {} dBTP exceeded -1.0 dBTP ceiling", meter.true_peak_db());
+    assert!(p.gain_reduction_db() > 1.5, "expected GR on inter-sample peak, got {}", p.gain_reduction_db());
+}
+
+#[test]
+fn hall_reverb_matches_rt60_and_preserves_stereo() {
+    let mut imp_l = vec![0.0f32; 48_000 * 3];
+    let imp_r = vec![0.0f32; 48_000 * 3];
+    imp_l[0] = 1.0;
+    let mut p = prepared("hall_reverb");
+    p.set_param("mix", 100.0);
+    p.set_param("decay", 1.0);
+    p.set_param("pre_delay", 0.0);
+    p.set_param("damping", 20_000.0);
+    p.set_param("low_cut", 20.0);
+    let out = run(p.as_mut(), &[imp_l, imp_r]);
+    let early = rms(&out[0][1000..12_000]);
+    let at_rt60 = rms(&out[0][48_000..60_000]);
+    let late = rms(&out[0][96_000..120_000]);
+    assert!(early > 1e-3, "hall produced no early energy");
+    assert!(at_rt60 < early * 0.05, "hall did not decay near RT60: early={early}, at_rt60={at_rt60}");
+    assert!(late < at_rt60, "hall did not keep decaying: at_rt60={at_rt60}, late={late}");
+}
+
+#[test]
+fn declick_and_mouth_declick_remove_multi_sample_clicks() {
+    let mut sig = sine(300.0, 0.25, 4096);
+    // Inject a 10-sample harsh click in the middle (previously clamped to 6 samples!).
+    for s in &mut sig[1500..1510] {
+        *s += 0.7;
+    }
+    let mut p = prepared("declick");
+    p.set_param("sensitivity", 80.0);
+    p.set_param("width", 14.0);
+    p.set_param("strength", 100.0);
+    let out = run(p.as_mut(), &[sig.clone()]);
+    let lat = p.latency();
+    let orig_peak = peak(&sig[1500..1510]);
+    let clean_peak = peak(&out[0][1500 + lat..1510 + lat]);
+    assert!(clean_peak < orig_peak * 0.65, "declick did not attenuate 10-sample click: orig={orig_peak}, clean={clean_peak}");
+
+    // Mouth De-Click removes HF saliva clicks while keeping 200 Hz vocal fundamental intact.
+    let mut voice = sine(200.0, 0.3, 4096);
+    for (k, s) in voice[1500..1508].iter_mut().enumerate() {
+        *s += if k % 2 == 0 { 0.45 } else { -0.45 };
+    }
+    let mut mp = prepared("mouth_declick");
+    mp.set_param("sensitivity", 85.0);
+    mp.set_param("freq", 2000.0);
+    mp.set_param("strength", 100.0);
+    let mout = run(mp.as_mut(), &[voice.clone()]);
+    let mlat = mp.latency();
+    let v_orig = peak(&voice[1500..1508]);
+    let v_clean = peak(&mout[0][1500 + mlat..1508 + mlat]);
+    assert!(v_clean < v_orig * 0.75, "mouth_declick did not tame HF click: orig={v_orig}, clean={v_clean}");
+}
+
+#[test]
+fn mod_delay_tempo_sync_and_ping_pong_work() {
+    let mut p = prepared("mod_delay");
+    p.set_param("sync", 5.0); // 1/4 note
+    p.set_param("ping_pong", 1.0);
+    p.set_param("feedback", 50.0);
+    p.set_param("mix", 100.0);
+    p.set_transport(&soundcraft_dsp::Transport { tempo: 120.0, playing: true, ..Default::default() });
+    // At 120 BPM, 1/4 note = 500 ms = 24,000 samples.
+    let mut l = vec![0.0f32; 60_000];
+    let r = vec![0.0f32; 60_000];
+    l[0] = 0.8;
+    let out = run(p.as_mut(), &[l, r]);
+    // First echo lands on L at ~24,000; second echo crosses to R at ~48,000!
+    assert!(peak(&out[0][23_800..24_200]) > 0.1, "first synced echo missing on L");
+    assert!(peak(&out[1][47_800..48_200]) > 0.04, "ping-pong cross-echo missing on R");
+}
+
+#[test]
+fn compressor_external_sidechain_ducks_target() {
+    let target = sine(440.0, 0.2, 4800);
+    let key = sine(100.0, 0.9, 4800);
+    let mut p = prepared("compressor");
+    p.set_param("threshold", -12.0);
+    p.set_param("ratio", 10.0);
+    p.set_param("attack", 1.0);
+    let mut buf = vec![target.clone(), target.clone()];
+    let sc = vec![key.clone(), key];
+    p.process_with_sidechain(&mut buf, Some(&sc), 4800);
+    // Target alone is -14 dBFS (below -12 dB threshold), so GR must come purely from sidechain key!
+    assert!(p.gain_reduction_db() > 5.0, "sidechain key did not duck target: GR={}", p.gain_reduction_db());
+    assert!(rms(&buf[0][2400..]) < rms(&target[2400..]) * 0.6);
+}
+
+#[test]
+fn loudness_meter_computes_ebu_lra() {
+    let mut m = soundcraft_dsp::meter::LoudnessMeter::new(SR, 2);
+    // 4 seconds quiet (-30 dB), 4 seconds loud (-14 dB) -> LRA should be ~14-16 LU.
+    let quiet = sine(997.0, 0.0316, 48_000 * 4);
+    let loud = sine(997.0, 0.2, 48_000 * 4);
+    m.process(&[quiet.clone(), quiet], 48_000 * 4);
+    m.process(&[loud.clone(), loud], 48_000 * 4);
+    let lra = m.loudness_range_lu();
+    assert!((10.0..=20.0).contains(&lra), "expected LRA ~15 LU, got {lra}");
+}

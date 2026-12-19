@@ -82,10 +82,14 @@ impl TimeShift {
     fn update(&mut self) {
         let d = self.delay_samples();
         if d != self.target {
-            if self.fade == 0 {
-                self.fade = XFADE;
+            if self.fade > 0 {
+                // Anchor to whichever tap currently dominates to avoid step discontinuities on drag.
+                if self.fade < XFADE / 2 {
+                    self.cur = self.target;
+                }
             }
             self.target = d;
+            self.fade = XFADE;
         }
     }
 }
@@ -443,7 +447,10 @@ impl Plugin for SignalGenerator {
 
 // ---------------------------------------------------------------------------------------------
 
-static DITHER_PARAMS: [ParamInfo; 2] = [choice("bits", "Bit Depth", &["16", "20", "24"], 0), toggle("noise_shaping", "Noise Shaping", false)];
+const SHAPE_MODES: &[&str] = &["Off", "1st-Order", "Psychoacoustic"];
+
+static DITHER_PARAMS: [ParamInfo; 2] =
+    [choice("bits", "Bit Depth", &["16", "20", "24"], 0), choice("noise_shaping", "Noise Shaping", SHAPE_MODES, 0)];
 
 pub static DITHER_INFO: PluginInfo = PluginInfo {
     id: "dither",
@@ -455,12 +462,16 @@ pub static DITHER_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// TPDF dither and requantization with optional first-order error-feedback noise shaping.
-/// Digital silence passes through as silence.
+// 5th-order F-weighted psychoacoustic error-feedback coefficients (pushes quantization noise
+// above 12 kHz where human hearing sensitivity drops rapidly).
+const PSYCHO_FIR: [f64; 5] = [1.623, -0.982, 0.109, 0.251, -0.158];
+
+/// Double-precision TPDF dither and requantization with 1st-order or 5th-order psychoacoustic
+/// error-feedback noise shaping. Digital silence passes through as silence.
 pub struct Dither {
     p: Params,
     rng: Rng,
-    err: Vec<f32>,
+    err: Vec<[f64; 5]>,
 }
 
 impl Default for Dither {
@@ -481,31 +492,39 @@ impl Plugin for Dither {
     param_plumbing!(DITHER_INFO);
 
     fn prepare(&mut self, _sample_rate: f32, _max_block: usize, channels: usize) {
-        self.err = vec![0.0; sane_channels(channels)];
+        self.err = vec![[0.0; 5]; sane_channels(channels)];
     }
 
     fn reset(&mut self) {
-        self.err.iter_mut().for_each(|e| *e = 0.0);
+        self.err.iter_mut().for_each(|e| *e = [0.0; 5]);
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.err.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let bits = [16.0f32, 20.0, 24.0].get(self.p.choice(0)).copied().unwrap_or(16.0);
-        let lsb = 2f32.powf(1.0 - bits);
-        let shape = self.p.on(1);
+        let bits = [16.0f64, 20.0, 24.0].get(self.p.choice(0)).copied().unwrap_or(16.0);
+        let lsb = 2f64.powf(1.0 - bits);
+        let shape = self.p.choice(1);
         for (b, e) in io.iter_mut().zip(self.err.iter_mut()) {
             for x in b.iter_mut().take(frames) {
                 if *x == 0.0 || !x.is_finite() {
                     *x = 0.0;
-                    *e = 0.0;
+                    *e = [0.0; 5];
                     continue;
                 }
-                let v = if shape { *x - *e } else { *x };
-                let d = (self.rng.bipolar() + self.rng.bipolar()) * 0.5 * lsb;
+                let x64 = f64::from(*x);
+                let fb = match shape {
+                    1 => e[0],
+                    2 => PSYCHO_FIR.iter().zip(e.iter()).map(|(&c, &h)| c * h).sum(),
+                    _ => 0.0,
+                };
+                let v = x64 - fb;
+                let d = (f64::from(self.rng.bipolar()) + f64::from(self.rng.bipolar())) * 0.5 * lsb;
                 let q = ((v + d) / lsb).round() * lsb;
-                *e = q - v;
-                *x = q.clamp(-1.0, 1.0 - lsb);
+                let err = (q - v).clamp(-2.0 * lsb, 2.0 * lsb);
+                e.copy_within(0..4, 1);
+                e[0] = err;
+                *x = q.clamp(-1.0, 1.0 - lsb) as f32;
             }
         }
     }

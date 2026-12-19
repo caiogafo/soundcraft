@@ -1,8 +1,8 @@
 //! Delay and modulation effects: Mod Delay, Chorus, Flanger, Phaser, Ring Modulator.
 
-use crate::params::{Params, choice, lin, log, param_plumbing};
+use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
 use crate::util::{DelayLine, Lfo, Rng, Smoother, flush, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
-use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
+use crate::{Category, ParamInfo, Plugin, PluginInfo, Transport, Unit};
 
 /// Per-channel LFO phase offset for stereo movement (channel 1 is offset by `spread` cycles).
 #[inline]
@@ -15,14 +15,19 @@ fn channel_phase(phase: f32, c: usize, spread: f32) -> f32 {
 
 const MAX_DELAY_MS: f32 = 2000.0;
 const MOD_DELAY_DEPTH_MS: f32 = 5.0;
+const DELAY_SYNC_LABELS: &[&str] = &["Free", "1/16", "1/8", "1/8D", "1/8T", "1/4", "1/4D", "1/4T", "1/2", "1/1"];
+const DELAY_SYNC_BEATS: [f32; 10] = [0.0, 0.25, 0.5, 0.75, 1.0 / 3.0, 1.0, 1.5, 2.0 / 3.0, 2.0, 4.0];
 
-static DELAY_PARAMS: [ParamInfo; 6] = [
+static DELAY_PARAMS: [ParamInfo; 9] = [
     log("time", "Time", 1.0, MAX_DELAY_MS, 250.0, Unit::Ms),
     lin("feedback", "Feedback", -99.0, 99.0, 30.0, Unit::Percent),
     lin("mix", "Mix", 0.0, 100.0, 30.0, Unit::Percent),
     log("mod_rate", "Mod Rate", 0.01, 10.0, 0.5, Unit::Hz),
     lin("mod_depth", "Mod Depth", 0.0, 100.0, 0.0, Unit::Percent),
     log("lpf", "LPF", 500.0, 20000.0, 12000.0, Unit::Hz),
+    choice("sync", "Tempo Sync", DELAY_SYNC_LABELS, 0),
+    toggle("ping_pong", "Ping-Pong", false),
+    log("hpf", "HPF", 20.0, 2000.0, 80.0, Unit::Hz),
 ];
 
 pub static DELAY_INFO: PluginInfo = PluginInfo {
@@ -35,18 +40,22 @@ pub static DELAY_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Feedback delay with modulation and a low-pass in the feedback path.
+/// Feedback delay with tempo sync, ping-pong cross-feedback, modulation, HPF/LPF and subtle
+/// analog tape saturation in the feedback loop.
 pub struct ModDelay {
     p: Params,
     sr: f32,
+    tempo: f32,
     lines: Vec<DelayLine>,
     lp: Vec<f32>,
+    hp: Vec<f32>,
     lfo: Lfo,
     time: Smoother,
     fb: Smoother,
     mix: Smoother,
     depth: Smoother,
     lp_coef: f32,
+    hp_coef: f32,
 }
 
 impl Default for ModDelay {
@@ -60,25 +69,40 @@ impl ModDelay {
         let mut d = Self {
             p: Params::new(&DELAY_PARAMS),
             sr: 48_000.0,
+            tempo: 120.0,
             lines: Vec::new(),
             lp: Vec::new(),
+            hp: Vec::new(),
             lfo: Lfo::new(),
             time: Smoother::new(250.0),
             fb: Smoother::new(0.0),
             mix: Smoother::new(0.0),
             depth: Smoother::new(0.0),
             lp_coef: 0.0,
+            hp_coef: 0.0,
         };
         d.update();
         d
     }
 
+    fn effective_time_ms(&self) -> f32 {
+        let sync = self.p.choice(6);
+        if sync == 0 {
+            self.p.v(0)
+        } else {
+            let beats = DELAY_SYNC_BEATS.get(sync).copied().unwrap_or(1.0);
+            let bpm = if self.tempo.is_finite() && self.tempo >= 20.0 { self.tempo } else { 120.0 };
+            (beats * 60_000.0 / bpm).clamp(1.0, MAX_DELAY_MS)
+        }
+    }
+
     fn update(&mut self) {
-        self.time.set(self.p.v(0));
+        self.time.set(self.effective_time_ms());
         self.fb.set(self.p.v(1) / 100.0);
         self.mix.set(self.p.v(2) / 100.0);
         self.depth.set(self.p.v(4) / 100.0 * MOD_DELAY_DEPTH_MS);
         self.lp_coef = (-std::f32::consts::TAU * self.p.v(5) / self.sr).exp();
+        self.hp_coef = (-std::f32::consts::TAU * self.p.v(8) / self.sr).exp();
     }
 }
 
@@ -96,6 +120,7 @@ impl Plugin for ModDelay {
             })
             .collect();
         self.lp = vec![0.0; self.lines.len()];
+        self.hp = vec![0.0; self.lines.len()];
         self.time.set_time(120.0, self.sr);
         for s in [&mut self.fb, &mut self.mix, &mut self.depth] {
             s.set_time(20.0, self.sr);
@@ -107,9 +132,19 @@ impl Plugin for ModDelay {
     fn reset(&mut self) {
         self.lines.iter_mut().for_each(DelayLine::clear);
         self.lp.iter_mut().for_each(|v| *v = 0.0);
+        self.hp.iter_mut().for_each(|v| *v = 0.0);
         self.lfo.reset();
         for s in [&mut self.time, &mut self.fb, &mut self.mix, &mut self.depth] {
             s.snap();
+        }
+    }
+
+    fn set_transport(&mut self, transport: &Transport) {
+        if transport.tempo.is_finite() && transport.tempo >= 20.0 {
+            self.tempo = transport.tempo as f32;
+            if self.p.choice(6) != 0 {
+                self.time.set(self.effective_time_ms());
+            }
         }
     }
 
@@ -117,23 +152,60 @@ impl Plugin for ModDelay {
         let ch = self.lines.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let inc = self.p.v(3) / self.sr;
-        let a = self.lp_coef;
+        let a_lp = self.lp_coef;
+        let a_hp = self.hp_coef;
+        let ping_pong = self.p.on(7) && ch >= 2;
         for n in 0..frames {
             let phase = self.lfo.tick(inc);
             let t = self.time.next();
             let fb = self.fb.next();
             let m = self.mix.next();
             let depth = self.depth.next();
-            for c in 0..ch {
-                let (Some(buf), Some(line), Some(lp)) = (io.get_mut(c), self.lines.get_mut(c), self.lp.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x } else { 0.0 };
-                let modv = depth * 0.5 * (1.0 + Lfo::sin_at(channel_phase(phase, c, 0.25)));
-                let d = ms_to_samples(t + modv, self.sr);
-                let y = line.read_cubic(d);
-                *lp = flush(y + (*lp - y) * a);
-                line.push(flush(dry + fb * *lp));
-                *x = dry * (1.0 - m) + *lp * m;
+            if ping_pong {
+                let dry_l = io[0].get(n).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+                let dry_r = io[1].get(n).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+                let mono_in = 0.5 * (dry_l + dry_r);
+                let dl = ms_to_samples(t + depth * 0.5 * (1.0 + Lfo::sin_at(phase)), self.sr);
+                let dr = ms_to_samples(t + depth * 0.5 * (1.0 + Lfo::sin_at(channel_phase(phase, 1, 0.25))), self.sr);
+                let yl = self.lines[0].read_cubic(dl);
+                let yr = self.lines[1].read_cubic(dr);
+                self.lp[0] = flush(yl + (self.lp[0] - yl) * a_lp);
+                self.lp[1] = flush(yr + (self.lp[1] - yr) * a_lp);
+                self.hp[0] = flush(self.lp[0] + (self.hp[0] - self.lp[0]) * a_hp);
+                self.hp[1] = flush(self.lp[1] + (self.hp[1] - self.lp[1]) * a_hp);
+                let wl = self.lp[0] - self.hp[0];
+                let wr = self.lp[1] - self.hp[1];
+                // Cross-feed L <-> R with gentle soft-clip saturation for tape warmth.
+                let fb_l = (mono_in + fb * wr).tanh();
+                let fb_r = (fb * wl).tanh();
+                self.lines[0].push(flush(fb_l));
+                self.lines[1].push(flush(fb_r));
+                io[0][n] = dry_l * (1.0 - m) + wl * m;
+                io[1][n] = dry_r * (1.0 - m) + wr * m;
+                for ch_buf in io.iter_mut().take(ch).skip(2) {
+                    if let Some(x) = ch_buf.get_mut(n) {
+                        let dry = if x.is_finite() { *x } else { 0.0 };
+                        *x = dry * (1.0 - m) + 0.5 * (wl + wr) * m;
+                    }
+                }
+            } else {
+                for c in 0..ch {
+                    let (Some(buf), Some(line), Some(lp), Some(hp)) = (io.get_mut(c), self.lines.get_mut(c), self.lp.get_mut(c), self.hp.get_mut(c))
+                    else {
+                        continue;
+                    };
+                    let Some(x) = buf.get_mut(n) else { continue };
+                    let dry = if x.is_finite() { *x } else { 0.0 };
+                    let modv = depth * 0.5 * (1.0 + Lfo::sin_at(channel_phase(phase, c, 0.25)));
+                    let d = ms_to_samples(t + modv, self.sr);
+                    let y = line.read_cubic(d);
+                    *lp = flush(y + (*lp - y) * a_lp);
+                    *hp = flush(*lp + (*hp - *lp) * a_hp);
+                    let wet = *lp - *hp;
+                    let fb_in = (dry + fb * wet).tanh();
+                    line.push(flush(fb_in));
+                    *x = dry * (1.0 - m) + wet * m;
+                }
             }
         }
     }
@@ -142,7 +214,7 @@ impl Plugin for ModDelay {
         // Time for feedback to fall by 60 dB.
         let fb = (self.p.v(1).abs() / 100.0).clamp(0.0, 0.99);
         let repeats = if fb < 1e-3 { 1.0 } else { (-60.0 / (20.0 * fb.log10())).min(500.0) + 1.0 };
-        ms_to_samples(self.p.v(0) * repeats, self.sr) as usize
+        ms_to_samples(self.effective_time_ms() * repeats, self.sr) as usize
     }
 }
 

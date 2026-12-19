@@ -1,23 +1,25 @@
-//! Clean-room Pro Tools `.ptx` session importer.
+//! Clean-room Pro Tools `.ptx` / `.ptf` session importer.
 //!
-//! Reads the 4 KiB-paged XOR-obfuscated `0x5a` chunk tree of Pro Tools v10+ `.ptx`
-//! files and maps sample rate, audio tracks/clips at their exact timeline positions,
-//! video tracks/files, and memory-location markers onto a [`Session`].
+//! Reads the XOR-obfuscated `0x5a` chunk tree of Pro Tools v10+ `.ptx` (4 KiB paged XOR)
+//! and legacy Pro Tools v5–9 `.ptf` (per-byte XOR) files and maps sample rate, audio
+//! tracks/clips at their exact timeline positions, video tracks/files, and memory-location
+//! markers onto a [`Session`].
 
 use super::import::available_sample_budget;
 use super::session::{DecodedFiles, decode_file_with_budget};
-use super::{MAX_IMPORT_SAMPLES, file_key, relink_videos, stored_path};
+use super::{MAX_IMPORT_SAMPLES, file_found, file_key, relink_videos, stored_path};
 use crate::{Engine, EngineError, Result};
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, FileFormat, MarkerKind, Session, Source, SourceId, TrackKind, VideoSource};
 use soundcraft_time::{SampleRate, Samples};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PTX_MAGIC: &[u8] = b"\x030010111100101011";
 const MAX_ITEMS: usize = 100_000;
+const MAX_CHUNK_DEPTH: usize = 32;
 
-/// Open a `.ptx` session file into `e`, keeping audio clips in position, video, and markers.
+/// Open a `.ptx` or `.ptf` session file into `e`, keeping audio clips in position, video, and markers.
 pub fn open_ptx(e: &mut Engine, path: &Path) -> Result<Vec<String>> {
     let raw = super::read_file(path)?;
     let mut s = parse_ptx(&raw, path)?;
@@ -27,8 +29,8 @@ pub fn open_ptx(e: &mut Engine, path: &Path) -> Result<Vec<String>> {
     let mut remaining_budget = available_sample_budget().min(MAX_IMPORT_SAMPLES);
 
     for src in &mut s.sources {
-        let key_path = stored_path(&src.path, path).map_err(|why| format!("{}: {why}", src.path));
-        let decoded = key_path.and_then(|p| {
+        let resolved = resolve_ptx_audio_path(&src.path, path);
+        let decoded = resolved.and_then(|p| {
             let key = file_key(&p);
             let already_cached = files.contains_key(&key);
             let budget = remaining_budget.min(available_sample_budget());
@@ -37,10 +39,11 @@ pub fn open_ptx(e: &mut Engine, path: &Path) -> Result<Vec<String>> {
                 let used = audio.frames().saturating_mul(usize::from(audio.buffer.num_channels()));
                 remaining_budget = remaining_budget.saturating_sub(used);
             }
-            Ok(audio)
+            Ok((p, audio))
         });
         match decoded {
-            Ok(audio) => {
+            Ok((resolved_path, audio)) => {
+                src.path = resolved_path.to_string_lossy().into_owned();
                 src.channels = audio.buffer.num_channels();
                 src.frames = audio.frames() as u64;
                 s.pool.insert(src.id, audio);
@@ -49,13 +52,15 @@ pub fn open_ptx(e: &mut Engine, path: &Path) -> Result<Vec<String>> {
         }
     }
 
-    // Clamp clip lengths to decoded audio length so out-of-range offsets never exceed source frames.
+    // Clamp clip lengths to decoded audio length and match track width to decoded stereo/multichannel audio.
     for tr in &mut s.tracks {
+        let mut max_ch = 1u16;
         for pl in &mut tr.playlists {
             for c in &mut pl.clips {
                 if let ClipContent::Audio { source, offset } = c.content
                     && let Some(audio) = s.pool.get(source)
                 {
+                    max_ch = max_ch.max(audio.buffer.num_channels());
                     let total = i64::try_from(audio.frames()).unwrap_or(i64::MAX);
                     let avail = total.saturating_sub(offset).max(1);
                     if c.length > avail {
@@ -63,6 +68,10 @@ pub fn open_ptx(e: &mut Engine, path: &Path) -> Result<Vec<String>> {
                     }
                 }
             }
+        }
+        if tr.kind == TrackKind::Audio && max_ch > 1 && tr.format == ChannelFormat::Mono {
+            tr.format = format_for_channels(max_ch);
+            tr.mixer.pan = soundcraft_model::Mixer::new(tr.format).pan;
         }
     }
 
@@ -76,6 +85,45 @@ pub fn open_ptx(e: &mut Engine, path: &Path) -> Result<Vec<String>> {
         e.message(format!("missing media: {m}"));
     }
     Ok(missing)
+}
+
+fn format_for_channels(channels: u16) -> ChannelFormat {
+    match channels {
+        0 | 1 => ChannelFormat::Mono,
+        2 => ChannelFormat::Stereo,
+        3 => ChannelFormat::Lcr,
+        4 => ChannelFormat::Quad,
+        5 => ChannelFormat::Surround50,
+        6 => ChannelFormat::Surround51,
+        _ => ChannelFormat::Surround71,
+    }
+}
+
+fn resolve_ptx_audio_path(raw_path: &str, session_path: &Path) -> std::result::Result<PathBuf, String> {
+    let primary = stored_path(raw_path, session_path).map_err(|why| format!("{raw_path}: {why}"));
+    if let Ok(found) = &primary
+        && file_found(found)
+    {
+        return Ok(found.clone());
+    }
+    let session_dir = session_path.parent().unwrap_or(Path::new(""));
+    let basename = raw_path.rsplit(['/', '\\', ':']).next().unwrap_or(raw_path);
+    if !basename.is_empty() && !basename.contains("..") {
+        let mut candidates = vec![
+            session_dir.join("Audio Files").join(basename),
+            session_dir.join(basename),
+            session_dir.join("Audio").join(basename),
+            session_dir.join("Bounced Files").join(basename),
+        ];
+        if let Some(parent) = session_dir.parent() {
+            candidates.push(parent.join("Audio Files").join(basename));
+            candidates.push(parent.join(basename));
+        }
+        if let Some(found) = candidates.into_iter().find(|c| file_found(c)) {
+            return Ok(found);
+        }
+    }
+    primary
 }
 
 fn probe_relinked_videos(s: &mut Session) {
@@ -113,24 +161,13 @@ fn probe_relinked_videos(s: &mut Session) {
     }
 }
 
-/// Decode the 4 KiB-paged XOR obfuscation and parse the `.ptx` chunk tree into a [`Session`].
+/// Decode the XOR obfuscation (PT 10+ 4 KiB-paged XOR or PT 5–9 per-byte XOR) and parse the
+/// `0x5a` chunk tree into a [`Session`].
 pub(crate) fn parse_ptx(raw: &[u8], path: &Path) -> Result<Session> {
     if raw.len() < 24 || !raw.starts_with(PTX_MAGIC) {
-        return Err(EngineError::Io(format!("{}: not a Pro Tools .ptx session", path.display())));
+        return Err(EngineError::Io(format!("{}: not a Pro Tools .ptx/.ptf session", path.display())));
     }
-    let step = u16::from(raw[18]) << 4;
-    let dec: Vec<u8> = raw
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            let page = ((i >> 12) as u16).wrapping_mul(step);
-            b ^ ((page & 0xff) as u8)
-        })
-        .collect();
-
-    if dec.get(20).copied() != Some(0x5a) {
-        return Err(EngineError::Io(format!("{}: unsupported .ptx encryption or version", path.display())));
-    }
+    let dec = deobfuscate(raw).ok_or_else(|| EngineError::Io(format!("{}: unsupported .ptx/.ptf encryption or version", path.display())))?;
 
     let name = path.file_stem().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
     let sample_rate = parse_sample_rate(&dec).unwrap_or(48_000);
@@ -214,6 +251,160 @@ pub(crate) fn parse_ptx(raw: &[u8], path: &Path) -> Result<Session> {
     Ok(s)
 }
 
+/// Find `d in 0..=255` such that `d.wrapping_mul(mul) == seed`.
+fn delta_for_mul(seed: u8, mul: u8) -> u8 {
+    (0u8..=255).find(|&d| d.wrapping_mul(mul) == seed).unwrap_or(0)
+}
+
+/// Read one byte from `raw` under the 4 KiB page-based XOR scheme (`key[page] = page * delta`).
+fn page_byte(raw: &[u8], i: usize, delta: u8) -> Option<u8> {
+    let b = *raw.get(i)?;
+    let key = ((i >> 12) as u8).wrapping_mul(delta);
+    Some(b ^ key)
+}
+
+/// Read one byte from `raw` under the legacy per-byte XOR scheme (`key[i] = i * delta`).
+fn stream_byte(raw: &[u8], i: usize, delta: u8) -> Option<u8> {
+    let b = *raw.get(i)?;
+    if i < 20 {
+        return Some(b);
+    }
+    let key = (i as u8).wrapping_mul(delta);
+    Some(b ^ key)
+}
+
+fn read_u32_with(raw: &[u8], off: usize, byte_at: impl Fn(&[u8], usize) -> Option<u8>) -> Option<u32> {
+    Some(u32::from_le_bytes([byte_at(raw, off)?, byte_at(raw, off + 1)?, byte_at(raw, off + 2)?, byte_at(raw, off + 3)?]))
+}
+
+fn read_u16_with(raw: &[u8], off: usize, byte_at: impl Fn(&[u8], usize) -> Option<u8>) -> Option<u16> {
+    Some(u16::from_le_bytes([byte_at(raw, off)?, byte_at(raw, off + 1)?]))
+}
+
+fn is_known_chunk_type(ctype: u16) -> bool {
+    matches!(
+        ctype,
+        0x1004 | 0x1006 | 0x1008 | 0x100b | 0x1015 | 0x1028 | 0x103a | 0x1052 | 0x1054 | 0x2030 | 0x2067 | 0x2077 | 0x2519 | 0x2629 | 0x262a
+    )
+}
+
+/// Score a candidate XOR decoder by walking top-level `0x5a` chunks from offset 20.
+/// Returns `(clean_eof, chunks_beyond_page0, known_chunks, total_chunks)`.
+fn score_chunk_walk(raw: &[u8], byte_at: impl Fn(&[u8], usize) -> Option<u8>) -> (bool, u32, u32, u32) {
+    let mut pos = 20usize;
+    let mut total = 0u32;
+    let mut beyond_p0 = 0u32;
+    let mut known = 0u32;
+    while pos + 7 <= raw.len() && total < 10_000 {
+        if byte_at(raw, pos) != Some(0x5a) {
+            return (false, beyond_p0, known, total);
+        }
+        let Some(size) = read_u32_with(raw, pos + 3, &byte_at).map(|s| s as usize) else {
+            return (false, beyond_p0, known, total);
+        };
+        let Some(next) = pos.checked_add(7).and_then(|p| p.checked_add(size)) else {
+            return (false, beyond_p0, known, total);
+        };
+        if size < 2 || next > raw.len() {
+            return (false, beyond_p0, known, total);
+        }
+        total += 1;
+        if pos >= 4096 {
+            beyond_p0 += 1;
+        }
+        if let Some(ct) = read_u16_with(raw, pos + 7, &byte_at)
+            && is_known_chunk_type(ct)
+        {
+            known += 1;
+        }
+        pos = next;
+    }
+    (pos == raw.len() && total > 0, beyond_p0, known, total)
+}
+
+/// Deobfuscate either a PT 10+ 4 KiB-paged `.ptx` or a legacy PT 5–9 per-byte `.ptf`.
+fn deobfuscate(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.get(20).copied() == Some(0x5a) {
+        if raw.len() <= 4096 {
+            return Some(raw.to_vec());
+        }
+        let delta = resolve_page_delta(raw);
+        let dec = raw.iter().enumerate().map(|(i, &b)| b ^ ((i >> 12) as u8).wrapping_mul(delta)).collect();
+        return Some(dec);
+    }
+
+    // Legacy PT 5–9 per-byte XOR: byte 20 must decode to 0x5a.
+    let delta = resolve_stream_delta(raw)?;
+    let dec = raw.iter().enumerate().map(|(i, &b)| if i < 20 { b } else { b ^ (i as u8).wrapping_mul(delta) }).collect::<Vec<u8>>();
+    (dec.get(20).copied() == Some(0x5a)).then_some(dec)
+}
+
+fn resolve_page_delta(raw: &[u8]) -> u8 {
+    let b18 = raw.get(18).copied().unwrap_or(0);
+    let b19 = raw.get(19).copied().unwrap_or(0);
+    // Header-derived candidates first: PT 10+ standard (`0x13` seed with multiplier -11 / 11),
+    // legacy soundcraft formula (`raw[18] << 4`), and unencrypted (`0`).
+    let candidates = [
+        delta_for_mul(b19, 245), // -11 mod 256
+        delta_for_mul(b19, 11),
+        b18.wrapping_shl(4),
+        delta_for_mul(b18, 245),
+        delta_for_mul(b18, 11),
+        b19.wrapping_shl(4),
+        0,
+    ];
+    let mut best_delta = candidates[0];
+    let mut best_score = (false, 0u32, 0u32, 0u32);
+    for d in candidates {
+        let sc = score_chunk_walk(raw, |r, i| page_byte(r, i, d));
+        if sc > best_score {
+            best_score = sc;
+            best_delta = d;
+        }
+        if sc.0 && sc.1 > 0 {
+            return d;
+        }
+    }
+    // Fall back to testing all 256 possible 8-bit page deltas so every PT version decodes cleanly.
+    for d in 0u8..=255 {
+        let sc = score_chunk_walk(raw, |r, i| page_byte(r, i, d));
+        if sc > best_score {
+            best_score = sc;
+            best_delta = d;
+        }
+    }
+    best_delta
+}
+
+fn resolve_stream_delta(raw: &[u8]) -> Option<u8> {
+    let target = raw.get(20).copied()? ^ 0x5a;
+    let b18 = raw.get(18).copied().unwrap_or(0);
+    let b19 = raw.get(19).copied().unwrap_or(0);
+    let preferred = [delta_for_mul(b19, 53), delta_for_mul(b18, 53)];
+    let mut best: Option<(u8, (bool, u32, u32, u32))> = None;
+    for d in preferred.into_iter().chain(0u8..=255) {
+        if 20u8.wrapping_mul(d) != target {
+            continue;
+        }
+        let sc = score_chunk_walk(raw, |r, i| stream_byte(r, i, d));
+        if best.is_none_or(|(_, b)| sc > b) {
+            best = Some((d, sc));
+        }
+        if sc.0 {
+            return Some(d);
+        }
+    }
+    best.map(|(d, _)| d)
+}
+
+fn decode_text(slice: &[u8]) -> String {
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.to_owned(),
+        // Pro Tools sessions on Windows/macOS often store accented names (e.g. Portuguese) in Latin-1/Windows-1252.
+        Err(_) => slice.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
 fn u16_le(b: &[u8], off: usize) -> Option<u16> {
     let bytes: [u8; 2] = b.get(off..off + 2)?.try_into().ok()?;
     Some(u16::from_le_bytes(bytes))
@@ -233,11 +424,19 @@ fn read_str(b: &[u8], off: usize) -> Option<(String, usize)> {
     let len = u32_le(b, off)? as usize;
     let end = off.checked_add(4)?.checked_add(len)?;
     let slice = b.get(off + 4..end)?;
-    Some((String::from_utf8_lossy(slice).into_owned(), end))
+    Some((decode_text(slice), end))
 }
 
-/// Iterate top-level `0x5a` chunks starting at `start` up to `end`.
-fn find_chunk<'a>(dec: &'a [u8], start: usize, end: usize, target_ctype: u16) -> Option<&'a [u8]> {
+/// Search `0x5a` chunks starting at `start` up to `end`, recursing into nested container chunks
+/// up to [`MAX_CHUNK_DEPTH`] when not found at the current level.
+fn find_chunk(dec: &[u8], start: usize, end: usize, target_ctype: u16) -> Option<&[u8]> {
+    find_chunk_inner(dec, start, end, target_ctype, 0)
+}
+
+fn find_chunk_inner(dec: &[u8], start: usize, end: usize, target_ctype: u16, depth: usize) -> Option<&[u8]> {
+    if depth >= MAX_CHUNK_DEPTH {
+        return None;
+    }
     let mut pos = start;
     while pos + 7 <= end {
         if dec.get(pos).copied() != Some(0x5a) {
@@ -252,6 +451,9 @@ fn find_chunk<'a>(dec: &'a [u8], start: usize, end: usize, target_ctype: u16) ->
         let body = &dec[pos + 7..pos + 7 + size];
         if u16_le(body, 0) == Some(target_ctype) {
             return Some(body);
+        }
+        if let Some(nested) = find_chunk_inner(body, 2, body.len(), target_ctype, depth + 1) {
+            return Some(nested);
         }
         pos += 7 + size;
     }
@@ -268,9 +470,7 @@ fn parse_media_names(dec: &[u8], container_ctype: u16, exts: &[&str]) -> Vec<Str
     let Some(container) = find_chunk(dec, 20, dec.len(), container_ctype) else {
         return Vec::new();
     };
-    let Some(tree) = find_chunk(container, 2, container.len(), 0x103a) else {
-        return Vec::new();
-    };
+    let tree = find_chunk(container, 2, container.len(), 0x103a).unwrap_or(container);
     let mut out = Vec::new();
     let mut i = 0;
     while i + 4 < tree.len() && out.len() < MAX_ITEMS {
@@ -278,12 +478,13 @@ fn parse_media_names(dec: &[u8], container_ctype: u16, exts: &[&str]) -> Vec<Str
             && (4..=512).contains(&len)
             && let Some(slice) = tree.get(i + 4..i + 4 + len)
             && slice.iter().all(|&c| (32..127).contains(&c) || c >= 0x80)
-            && let Ok(s) = std::str::from_utf8(slice)
-            && Path::new(s).extension().and_then(OsStr::to_str).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
         {
-            out.push(s.to_owned());
-            i += 4 + len;
-            continue;
+            let s = decode_text(slice);
+            if Path::new(&s).extension().and_then(OsStr::to_str).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x))) {
+                out.push(s);
+                i += 4 + len;
+                continue;
+            }
         }
         i += 1;
     }
@@ -450,9 +651,138 @@ fn parse_markers(dec: &[u8]) -> Vec<PtxMarker> {
 mod tests {
     use super::*;
 
+    fn chunk(ctype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(2 + payload.len());
+        body.extend_from_slice(&ctype.to_le_bytes());
+        body.extend_from_slice(payload);
+        let mut out = Vec::with_capacity(7 + body.len());
+        out.push(0x5a);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn ptx_str(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + bytes.len());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn sample_ptx_body(audio_name: &[u8], track_name: &str, pad_past_page0: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        // 0x1028 sample rate = 48000 at offset 11 in body (so offset 9 in payload after 2-byte ctype).
+        let mut sr_payload = vec![0u8; 16];
+        sr_payload[9..13].copy_from_slice(&48_000u32.to_le_bytes());
+        body.extend_from_slice(&chunk(0x1028, &sr_payload));
+
+        // Optional padding chunk to force media/regions/tracks past the 4 KiB page boundary.
+        if pad_past_page0 {
+            body.extend_from_slice(&chunk(0x0001, &vec![0u8; 4200]));
+        }
+
+        // 0x1004 audio file list wrapped in a container chunk (tests nested chunk search too).
+        let tree = chunk(0x103a, &ptx_str(audio_name));
+        let audio_chunk = chunk(0x1004, &tree);
+        body.extend_from_slice(&chunk(0x0002, &audio_chunk));
+
+        // 0x262a regions container -> 0x2629 region entry (offset=0, length=48000, src_idx=0).
+        let mut reg_payload = Vec::new();
+        reg_payload.extend_from_slice(&[0x28, 0x26]);
+        reg_payload.extend_from_slice(&ptx_str(b"Fala 01"));
+        reg_payload.push(0); // flag
+        reg_payload.push(0x00); // lens[0]=0
+        reg_payload.push(0x40); // lens[1]=4, lens[2]=0
+        reg_payload.push(0x00); // lens[3]=0, lens[4]=0
+        reg_payload.extend_from_slice(&48_000u32.to_le_bytes()); // length
+        reg_payload.extend_from_slice(&0u32.to_le_bytes()); // src_idx = 0
+        reg_payload.extend_from_slice(&0u32.to_le_bytes()); // trailing 4 bytes so src_idx is at len-8
+        let mut regions_payload = vec![0u8; 4];
+        regions_payload.extend_from_slice(&chunk(0x2629, &reg_payload));
+        body.extend_from_slice(&chunk(0x262a, &regions_payload));
+
+        // 0x1054 track placements -> 0x1052 track -> placement with 0x104f marker.
+        let mut pl_payload = vec![0u8; 2];
+        pl_payload.extend_from_slice(&[0x4f, 0x10, 0, 0]);
+        pl_payload.extend_from_slice(&0u32.to_le_bytes()); // region_idx = 0
+        pl_payload.extend_from_slice(&[0, 0]);
+        pl_payload.extend_from_slice(&96_000u64.to_le_bytes()); // start = 2s at 48kHz
+        let mut tr_payload = ptx_str(track_name.as_bytes());
+        tr_payload.extend_from_slice(&[0u8; 4]);
+        tr_payload.extend_from_slice(&chunk(0x1053, &pl_payload));
+        let mut tracks_payload = vec![0u8; 4];
+        tracks_payload.extend_from_slice(&chunk(0x1052, &tr_payload));
+        body.extend_from_slice(&chunk(0x1054, &tracks_payload));
+        body
+    }
+
     #[test]
     fn non_ptx_bytes_return_error_without_panic() {
         let err = parse_ptx(b"not a ptx", Path::new("bad.ptx")).unwrap_err().to_string();
-        assert!(err.contains("not a Pro Tools .ptx session"));
+        assert!(err.contains("not a Pro Tools .ptx/.ptf session"));
+    }
+
+    #[test]
+    fn pt10_multipage_xor_and_nested_chunks_parse_cleanly() {
+        // Use a real PT10+ header layout (0x11=0x00, 0x12=0x05, 0x13=seed) with a non-multiple-of-16 delta.
+        let delta: u8 = 0x37;
+        let seed: u8 = delta.wrapping_mul(245); // -11 mod 256
+        let mut plain = Vec::new();
+        plain.extend_from_slice(PTX_MAGIC);
+        plain.extend_from_slice(&[0x00, 0x05, seed]);
+        // Include Latin-1 accented Portuguese filename ("Pérola_01.wav").
+        plain.extend_from_slice(&sample_ptx_body(b"P\xe9rola_01.wav", "Dialogo", true));
+        let raw: Vec<u8> = plain.iter().enumerate().map(|(i, &b)| b ^ ((i >> 12) as u8).wrapping_mul(delta)).collect();
+
+        let s = parse_ptx(&raw, Path::new("Unidub_Ep01.ptx")).unwrap();
+        assert_eq!(s.sample_rate.hz(), 48_000);
+        assert_eq!(s.tracks.len(), 1);
+        assert_eq!(s.tracks[0].name, "Dialogo");
+        assert_eq!(s.tracks[0].clips().len(), 1);
+        assert_eq!(s.tracks[0].clips()[0].start, 96_000);
+        assert_eq!(s.sources.len(), 1);
+        assert_eq!(s.sources[0].path, "Audio Files/Pérola_01.wav");
+    }
+
+    #[test]
+    fn legacy_ptf_byte_xor_parses_cleanly() {
+        let delta: u8 = 0x2b;
+        let seed: u8 = delta.wrapping_mul(53);
+        let mut plain = Vec::new();
+        plain.extend_from_slice(PTX_MAGIC);
+        plain.extend_from_slice(&[0x00, 0x01, seed]);
+        plain.extend_from_slice(&sample_ptx_body("EPISÓDIO_01.wav".as_bytes(), "Voz", false));
+        let raw: Vec<u8> = plain.iter().enumerate().map(|(i, &b)| if i < 20 { b } else { b ^ (i as u8).wrapping_mul(delta) }).collect();
+
+        let s = parse_ptx(&raw, Path::new("Desenho.ptf")).unwrap();
+        assert_eq!(s.tracks.len(), 1);
+        assert_eq!(s.tracks[0].name, "Voz");
+        assert_eq!(s.sources[0].path, "Audio Files/EPISÓDIO_01.wav");
+    }
+
+    #[test]
+    fn open_ptx_stereo_track_upgrade_resets_mixer_pan_to_stereo_pair() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-ptx-stereo-pan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Audio Files")).unwrap();
+        let wav_path = dir.join("Audio Files").join("StereoVox.wav");
+        let wav = craft_audio::encode(&craft_audio::AudioBuffer::new(48_000, 2, 4800), &craft_audio::EncodeOptions::default()).unwrap();
+        std::fs::write(&wav_path, wav).unwrap();
+
+        let mut plain = Vec::new();
+        plain.extend_from_slice(PTX_MAGIC);
+        plain.extend_from_slice(&[0x00, 0x05, 0x00]);
+        plain.extend_from_slice(&sample_ptx_body(b"StereoVox.wav", "Vox", false));
+        let ptx_path = dir.join("StereoTest.ptx");
+        std::fs::write(&ptx_path, plain).unwrap();
+
+        let mut e = Engine::default();
+        let missing = open_ptx(&mut e, &ptx_path).unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
+        let tr = &e.session().tracks[0];
+        assert_eq!(tr.format, ChannelFormat::Stereo);
+        assert_eq!(tr.mixer.pan, vec![-1.0, 1.0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

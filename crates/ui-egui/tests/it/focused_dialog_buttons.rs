@@ -117,7 +117,7 @@ fn enter_on_a_focused_radio_button_picks_it_and_keeps_the_dialog_open() {
     let mut h = harness(app);
     assert_eq!(h.state().dialogs.open_name(), Some("fades"));
     enter_on_widget(&mut h, Role::RadioButton, "Linear");
-    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Fades { shape }) if shape == "linear"));
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Fades { shape, .. }) if shape == "linear"));
 }
 
 #[test]

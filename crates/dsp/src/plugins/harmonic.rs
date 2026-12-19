@@ -3,15 +3,18 @@
 
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
-use crate::util::{DcBlocker, Rng, Smoother, flush, frames_in, sane_channels, sane_sr, time_coef};
+use crate::util::{DcBlocker, Oversampler4x, Rng, Smoother, flush, frames_in, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
-static SAT_PARAMS: [ParamInfo; 5] = [
+const SAT_MODELS: &[&str] = &["Tape", "Tube", "Soft Clip", "Hard Clip", "Fold"];
+
+static SAT_PARAMS: [ParamInfo; 6] = [
     lin("drive", "Drive", 0.0, 36.0, 6.0, Unit::Db),
     lin("bias", "Asymmetry", 0.0, 100.0, 0.0, Unit::Percent),
     log("tone", "Tone", 1000.0, 20000.0, 20000.0, Unit::Hz),
     lin("mix", "Mix", 0.0, 100.0, 100.0, Unit::Percent),
     lin("output", "Output", -24.0, 12.0, 0.0, Unit::Db),
+    choice("model", "Model", SAT_MODELS, 0),
 ];
 
 pub static SAT_INFO: PluginInfo = PluginInfo {
@@ -24,11 +27,34 @@ pub static SAT_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Smooth tanh waveshaper, normalized so a full-scale input still peaks near full scale (more
-/// drive = more harmonics and density). Asymmetry adds even harmonics (the DC is removed).
+#[inline]
+fn shape_sample(model: usize, u: f32) -> f32 {
+    match model {
+        // Warm analog tape: smooth tanh saturation.
+        0 => u.tanh(),
+        // Asymmetric triode tube curve: soft compression on negative half, warmer harmonics on positive.
+        1 => {
+            if u >= 0.0 {
+                (u * 1.15).tanh()
+            } else {
+                u / (1.0 - 0.75 * u)
+            }
+        }
+        // Soft algebraic clip: 2/pi * atan(pi/2 * u).
+        2 => (std::f32::consts::FRAC_2_PI) * (std::f32::consts::FRAC_PI_2 * u).atan(),
+        // Hard clip with smooth knee edge.
+        3 => u.clamp(-1.0, 1.0),
+        // Wavefolder: sine-fold for rich synthetic harmonics.
+        _ => (u * std::f32::consts::FRAC_PI_2).sin(),
+    }
+}
+
+/// 4× oversampled multi-model analog saturator (Tape, Tube, Soft/Hard Clip, Wavefold) with
+/// asymmetry, DC blocking and tone shaping.
 pub struct Saturator {
     p: Params,
     sr: f32,
+    os: Vec<Oversampler4x>,
     dc: Vec<DcBlocker>,
     lp: Vec<f32>,
     drive: Smoother,
@@ -49,6 +75,7 @@ impl Saturator {
         let mut s = Self {
             p: Params::new(&SAT_PARAMS),
             sr: 48_000.0,
+            os: Vec::new(),
             dc: Vec::new(),
             lp: Vec::new(),
             drive: Smoother::new(1.0),
@@ -77,6 +104,7 @@ impl Plugin for Saturator {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         let ch = sane_channels(channels);
+        self.os = vec![Oversampler4x::default(); ch];
         self.dc = vec![DcBlocker::new(10.0, self.sr); ch];
         self.lp = vec![0.0; ch];
         for s in [&mut self.drive, &mut self.bias, &mut self.mix, &mut self.out] {
@@ -87,6 +115,7 @@ impl Plugin for Saturator {
     }
 
     fn reset(&mut self) {
+        self.os.iter_mut().for_each(Oversampler4x::reset);
         self.dc.iter_mut().for_each(DcBlocker::reset);
         self.lp.iter_mut().for_each(|v| *v = 0.0);
         for s in [&mut self.drive, &mut self.bias, &mut self.mix, &mut self.out] {
@@ -98,20 +127,26 @@ impl Plugin for Saturator {
         let ch = self.dc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let a = self.tone;
+        let model = self.p.choice(5);
         for n in 0..frames {
             let g = self.drive.next();
             let b = self.bias.next();
             let m = self.mix.next();
             let o = self.out.next();
-            let tb = b.tanh();
-            let norm = 1.0 / ((g + b).tanh() - tb).max(1e-3);
+            let tb = shape_sample(model, b);
+            let norm = if model == 4 { 1.0 } else { 1.0 / (shape_sample(model, g + b) - tb).abs().max(0.1) };
             for c in 0..ch {
-                let (Some(buf), Some(dc), Some(lp)) = (io.get_mut(c), self.dc.get_mut(c), self.lp.get_mut(c)) else { continue };
+                let (Some(buf), Some(os), Some(dc), Some(lp)) = (io.get_mut(c), self.os.get_mut(c), self.dc.get_mut(c), self.lp.get_mut(c)) else {
+                    continue;
+                };
                 let Some(x) = buf.get_mut(n) else { continue };
                 let dry = if x.is_finite() { *x } else { 0.0 };
-                let mut y = ((g * dry + b).tanh() - tb) * norm;
-                if b > 0.0 {
-                    y = dc.process(y);
+                let shaped = os.process(dry, |s| (shape_sample(model, g * s + b) - tb) * norm);
+                let mut y = dc.process(shaped);
+                // Smooth C1 soft-ceiling absorbs tiny 4x anti-alias Gibbs overshoot on extreme drives.
+                let ay = y.abs();
+                if ay > 0.96 {
+                    y = y.signum() * (0.96 + 0.04 * ((ay - 0.96) / 0.04).tanh());
                 }
                 if a > 0.0 {
                     *lp = flush(y + (*lp - y) * a);
@@ -245,10 +280,11 @@ pub static RECT_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Half/full-wave rectifier (octave-up harmonics) with DC removal.
+/// 4× oversampled half/full-wave rectifier (octave-up harmonics without aliasing) with DC removal.
 pub struct Rectifier {
     p: Params,
     sr: f32,
+    os: Vec<Oversampler4x>,
     dc: Vec<DcBlocker>,
     mix: Smoother,
     out: Smoother,
@@ -262,7 +298,8 @@ impl Default for Rectifier {
 
 impl Rectifier {
     pub fn new() -> Self {
-        let mut r = Self { p: Params::new(&RECT_PARAMS), sr: 48_000.0, dc: Vec::new(), mix: Smoother::new(1.0), out: Smoother::new(1.0) };
+        let mut r =
+            Self { p: Params::new(&RECT_PARAMS), sr: 48_000.0, os: Vec::new(), dc: Vec::new(), mix: Smoother::new(1.0), out: Smoother::new(1.0) };
         r.update();
         r
     }
@@ -278,7 +315,9 @@ impl Plugin for Rectifier {
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
-        self.dc = vec![DcBlocker::new(10.0, self.sr); sane_channels(channels)];
+        let ch = sane_channels(channels);
+        self.os = vec![Oversampler4x::default(); ch];
+        self.dc = vec![DcBlocker::new(10.0, self.sr); ch];
         self.mix.set_time(20.0, self.sr);
         self.out.set_time(20.0, self.sr);
         self.update();
@@ -286,6 +325,7 @@ impl Plugin for Rectifier {
     }
 
     fn reset(&mut self) {
+        self.os.iter_mut().for_each(Oversampler4x::reset);
         self.dc.iter_mut().for_each(DcBlocker::reset);
         self.mix.snap();
         self.out.snap();
@@ -299,10 +339,10 @@ impl Plugin for Rectifier {
             let m = self.mix.next();
             let o = self.out.next();
             for c in 0..ch {
-                let (Some(buf), Some(dc)) = (io.get_mut(c), self.dc.get_mut(c)) else { continue };
+                let (Some(buf), Some(os), Some(dc)) = (io.get_mut(c), self.os.get_mut(c), self.dc.get_mut(c)) else { continue };
                 let Some(x) = buf.get_mut(n) else { continue };
                 let dry = if x.is_finite() { *x } else { 0.0 };
-                let r = if full { dry.abs() } else { dry.max(0.0) };
+                let r = os.process(dry, |s| if full { s.abs() } else { s.max(0.0) });
                 let wet = dc.process(r);
                 *x = (dry * (1.0 - m) + wet * m) * o;
             }

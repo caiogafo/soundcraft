@@ -18,7 +18,7 @@ type CFTypeRef = *const c_void;
 type CFIndex = isize;
 
 /// Most channels on one Audio Unit bus that we set up.
-pub const MAX_AU_CHANNELS: usize = 8;
+pub const MAX_AU_CHANNELS: usize = 16;
 /// Largest render slice we configure.
 pub const MAX_SLICE: usize = 8192;
 /// Most parameters read from one unit.
@@ -44,6 +44,8 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
 const PROP_HOST_CALLBACKS: u32 = 27;
+const PROP_FULL_STATE: u32 = 36;
+const PROP_OFFLINE_RENDER: u32 = 37;
 
 const SCOPE_GLOBAL: u32 = 0;
 const SCOPE_INPUT: u32 = 1;
@@ -605,6 +607,12 @@ impl Instance {
         (st == 0 && v.is_finite()).then_some(v)
     }
 
+    /// Tells the unit whether rendering is offline (`kAudioUnitProperty_OfflineRender`).
+    pub fn set_offline(&self, offline: bool) {
+        let v: u32 = u32::from(offline);
+        let _ = self.set_property(PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, &v);
+    }
+
     fn format(&self, scope: u32, sample_rate: f64, channels: usize) -> OSStatus {
         let asbd = AudioStreamBasicDescription {
             sample_rate,
@@ -640,18 +648,19 @@ impl Instance {
             }
         }
         let want = channels.clamp(1, MAX_AU_CHANNELS);
-        let mut tried = [0usize; 3];
+        let candidates: [(usize, usize); 4] = [(want, want), (2, 2), (1, 1), (1, 2)];
+        let mut tried = [(0usize, 0usize); 4];
         let mut ok = None;
         let mut last = 0;
-        for (k, ch) in [want, 2, 1].into_iter().enumerate() {
-            if tried.contains(&ch) {
+        for (k, &(in_ch, out_ch)) in candidates.iter().enumerate() {
+            if (!self.has_input && in_ch != out_ch) || tried.contains(&(in_ch, out_ch)) {
                 continue;
             }
             if let Some(t) = tried.get_mut(k) {
-                *t = ch;
+                *t = (in_ch, out_ch);
             }
-            let o = self.format(SCOPE_OUTPUT, sample_rate, ch);
-            let i = if self.has_input { self.format(SCOPE_INPUT, sample_rate, ch) } else { 0 };
+            let o = self.format(SCOPE_OUTPUT, sample_rate, out_ch);
+            let i = if self.has_input { self.format(SCOPE_INPUT, sample_rate, in_ch) } else { 0 };
             if o != 0 || i != 0 {
                 last = if o != 0 { o } else { i };
                 continue;
@@ -659,24 +668,24 @@ impl Instance {
             // SAFETY: the unit is live and uninitialized.
             let st = unsafe { AudioUnitInitialize(self.unit) };
             if st == 0 {
-                ok = Some(ch);
+                ok = Some((in_ch, out_ch));
                 break;
             }
             last = st;
         }
-        let ch = ok.ok_or_else(|| format!("the unit accepts no 1/2/{want}-channel float format ({last})"))?;
+        let (in_ch, out_ch) = ok.ok_or_else(|| format!("the unit accepts no 1/2/{want}-channel float format ({last})"))?;
         self.initialized = true;
-        self.channels = ch;
+        self.channels = out_ch;
         self.sample_rate = sample_rate;
         self.time().sample_rate.store(sample_rate.to_bits(), Ordering::Relaxed);
-        self.outputs = (0..ch).map(|_| vec![0.0; mf]).collect();
+        self.outputs = (0..out_ch).map(|_| vec![0.0; mf]).collect();
         // SAFETY: the callback only runs inside `AudioUnitRender`, which is not running now
         // (we hold `&mut self`), so this exclusive access does not alias.
         let input = unsafe { &mut *self.input };
-        input.bufs = if self.has_input { (0..ch).map(|_| vec![0.0; mf]).collect() } else { Vec::new() };
+        input.bufs = if self.has_input { (0..in_ch).map(|_| vec![0.0; mf]).collect() } else { Vec::new() };
         input.frames = 0;
         self.max_frames = mf;
-        Ok(ch)
+        Ok(out_ch)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -735,6 +744,11 @@ impl Instance {
 
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    pub fn in_channels(&self) -> usize {
+        // SAFETY: see `input_mut`: no render runs while we hold `&self`.
+        unsafe { (*self.input).bufs.len() }
     }
 
     pub fn reset(&mut self) {
@@ -883,7 +897,12 @@ impl Instance {
         }
         // SAFETY: `plist` is a live CF object we own.
         let is_dict = unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() };
-        let st = if is_dict { self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist) } else { -50 };
+        let st = if is_dict {
+            let full = self.set_property(PROP_FULL_STATE, SCOPE_GLOBAL, 0, &plist);
+            if full == 0 { 0 } else { self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist) }
+        } else {
+            -50
+        };
         release(plist);
         st == 0
     }
@@ -905,7 +924,8 @@ impl StateLink {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The unit's `ClassInfo` as a binary property list (`None` once the instance is gone).
+    /// The unit's `FullState` (falling back to `ClassInfo`) as a binary property list (`None` once
+    /// the instance is gone).
     pub fn save_state(&self) -> Option<Vec<u8>> {
         let g = self.lock();
         let unit = g.0?;
@@ -913,7 +933,14 @@ impl StateLink {
         let mut size = std::mem::size_of::<CFTypeRef>() as u32;
         // SAFETY: the unit is live while the link holds it (see the type); the property is a
         // `CFPropertyListRef` returned +1; `plist` is a local pointer.
-        let st = unsafe { AudioUnitGetProperty(unit, PROP_CLASS_INFO, SCOPE_GLOBAL, 0, (&mut plist as *mut CFTypeRef).cast(), &mut size) };
+        let mut st = unsafe { AudioUnitGetProperty(unit, PROP_FULL_STATE, SCOPE_GLOBAL, 0, (&mut plist as *mut CFTypeRef).cast(), &mut size) };
+        if st != 0 || plist.is_null() {
+            release(plist);
+            plist = ptr::null();
+            size = std::mem::size_of::<CFTypeRef>() as u32;
+            // SAFETY: fallback to standard `ClassInfo` for units that do not implement `FullState`.
+            st = unsafe { AudioUnitGetProperty(unit, PROP_CLASS_INFO, SCOPE_GLOBAL, 0, (&mut plist as *mut CFTypeRef).cast(), &mut size) };
+        }
         if st != 0 || plist.is_null() {
             release(plist);
             return None;

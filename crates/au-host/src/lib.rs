@@ -55,8 +55,10 @@ pub const TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
 pub const TYPE_MUSIC_EFFECT: u32 = u32::from_be_bytes(*b"aumf");
 /// `aumu`: a music device (instrument).
 pub const TYPE_INSTRUMENT: u32 = u32::from_be_bytes(*b"aumu");
+/// `augn`: an audio generator (produces audio without an audio input bus).
+pub const TYPE_GENERATOR: u32 = u32::from_be_bytes(*b"augn");
 /// The component types SoundCraft hosts.
-pub const SUPPORTED_TYPES: [u32; 3] = [TYPE_EFFECT, TYPE_MUSIC_EFFECT, TYPE_INSTRUMENT];
+pub const SUPPORTED_TYPES: [u32; 4] = [TYPE_EFFECT, TYPE_MUSIC_EFFECT, TYPE_INSTRUMENT, TYPE_GENERATOR];
 
 /// True when a component type is one SoundCraft hosts (effects, music effects, instruments).
 pub fn is_supported_type(ty: u32) -> bool {
@@ -116,7 +118,7 @@ pub fn parse_id(id: &str) -> Option<(u32, u32, u32)> {
 
 /// The insert-menu category of a component, from its type, subtype and name.
 pub fn category_for(ty: u32, subtype: u32, name: &str) -> Category {
-    if ty == TYPE_INSTRUMENT {
+    if ty == TYPE_INSTRUMENT || ty == TYPE_GENERATOR {
         return Category::Instrument;
     }
     let by_sub = match &subtype.to_be_bytes() {
@@ -296,6 +298,8 @@ mod tests {
         assert_eq!(parse_id("au:aufx:dely:appl"), Some(dly));
         let dls = (TYPE_INSTRUMENT, u32::from_be_bytes(*b"dls "), u32::from_be_bytes(*b"appl"));
         assert_eq!(parse_id("au:aumu:dls :appl"), Some(dls));
+        let au_gen = (TYPE_GENERATOR, u32::from_be_bytes(*b"afpl"), u32::from_be_bytes(*b"appl"));
+        assert_eq!(parse_id("au:augn:afpl:appl"), Some(au_gen));
         // Colons inside a code are fine: fields have fixed widths.
         let odd = (TYPE_MUSIC_EFFECT, u32::from_be_bytes(*b"a:b:"), 0x0000_00FF);
         let s = format_id(odd.0, odd.1, odd.2);

@@ -307,7 +307,14 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Clip List focus: Delete removes the selected rows from the session;
         // Alt/Option+Delete skips the confirmation dialog. Audio files remain
         // on disk, matching SoundCraft's existing Clear command semantics.
-        Key::Delete if app.engine.session().edit.keyboard_focus == "clips" && !m.command && !m.ctrl && !m.shift => {
+        Key::Delete
+            if app.ui.show_clip_list
+                && app.engine.session().edit.keyboard_focus == "clips"
+                && app.ui.selected_fade.is_none()
+                && !m.command
+                && !m.ctrl
+                && !m.shift =>
+        {
             let (clips, sources) = {
                 let edit = &app.engine.session().edit;
                 (edit.selected_clips.clone(), edit.selected_sources.clone())
@@ -318,6 +325,21 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
                 app.dialogs.open_clear(&app.engine, clips, sources);
             }
             true
+        }
+        // Edit Window: Delete/Backspace deletes the selected fade (if one is selected) or clears the selected audio/clips.
+        Key::Delete | Key::Backspace if !m.command && !m.ctrl && !m.alt && !m.shift && app.ui.window == MainWindow::Edit => {
+            if let Some((clip_id, fade_in)) = app.ui.selected_fade.take() {
+                let _ = app.run("edit.fades_delete", json!({"clip": clip_id.0, "side": if fade_in { "in" } else { "out" }}));
+                true
+            } else {
+                let ed = &app.engine.session().edit;
+                if !ed.selection.is_empty() || !ed.selected_clips.is_empty() {
+                    let _ = app.run("edit.clear", json!({}));
+                    true
+                } else {
+                    false
+                }
+            }
         }
         // File > Open Most Recent. SoundCraft keeps the same recent-session list used by its
         // File menu; use the newest entry and preserve the normal unsaved-session prompt.
@@ -1189,7 +1211,28 @@ fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
         Key::S => "edit.trim_end_to_insertion",
         Key::D => "edit.fade_to_start",
         Key::G => "edit.fade_to_end",
-        Key::F => "edit.fades_create",
+        Key::F => {
+            let last = &app.ui.last_fades;
+            let mut params = json!({
+                "shape": last.shape,
+                "out_shape": last.out_shape,
+                "curvature": last.curvature,
+                "out_curvature": last.out_curvature,
+                "placement": last.placement,
+            });
+            let s = app.engine.session();
+            let r = s.edit.selection;
+            let whole_or_empty = r.is_empty()
+                || s.edit
+                    .selected_tracks
+                    .iter()
+                    .any(|tid| s.track(*tid).is_some_and(|tr| tr.clips().iter().any(|c| r.start <= c.start && r.end >= c.end())));
+            if whole_or_empty {
+                params["length"] = json!(last.length_samples.max(1));
+            }
+            let _ = app.run("edit.fades_create", params);
+            return true;
+        }
         Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9 => {
             play_edit_boundary(app, key);
             return true;
